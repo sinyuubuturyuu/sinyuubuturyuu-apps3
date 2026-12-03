@@ -49,6 +49,21 @@
       <button id="helpBtn" type="button">ヘルプ</button>
       <span id="status"></span>
     </div>
+    <section class="operation-csv" aria-label="運行CSV">
+      <div class="operation-csv-actions">
+        <button id="operationCsvImport" type="button" disabled>運行CSVを反映</button>
+        <button id="operationCsvClear" type="button" disabled>運行日の丸をクリア</button>
+        <input id="operationCsvFiles" type="file" accept=".csv,text/csv" multiple hidden />
+      </div>
+      <p id="operationCsvStatus" role="status" hidden></p>
+      <div id="operationCsvResult" hidden>
+        <p id="operationCsvSummary"></p>
+        <details id="operationCsvIssues" hidden>
+          <summary></summary>
+          <ul></ul>
+        </details>
+      </div>
+    </section>
   </header>
 
   <main class="sheet-wrap">

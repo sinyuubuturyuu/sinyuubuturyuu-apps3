@@ -1,4 +1,4 @@
-﻿import { getApp, getApps, initializeApp } from "https://www.gstatic.com/firebasejs/12.2.1/firebase-app.js";
+import { getApp, getApps, initializeApp } from "https://www.gstatic.com/firebasejs/12.2.1/firebase-app.js";
 import { connectAuthEmulator, getAuth, updateCurrentUser } from "https://www.gstatic.com/firebasejs/12.2.1/firebase-auth.js";
 import {
   collection,
@@ -14,6 +14,8 @@ import {
   setDoc,
   where
 } from "https://www.gstatic.com/firebasejs/12.2.1/firebase-firestore.js";
+import { parseCsv } from "./csv.js";
+import { importOperationCsvFiles, operationIdentityKey } from "./operation-csv.js";
 
 const CHECK_STATES = ["", "レ", "☓", "▲"];
 const HOLIDAY_MARK = "休";
@@ -219,6 +221,13 @@ const driverHeadEl = document.getElementById("driverHead");
 const exportExcelBtnEl = document.getElementById("exportExcelBtn");
 const restoreExcelBtnEl = document.getElementById("restoreExcelBtn");
 const helpBtnEl = document.getElementById("helpBtn");
+const operationCsvImportEl = document.getElementById("operationCsvImport");
+const operationCsvClearEl = document.getElementById("operationCsvClear");
+const operationCsvFilesEl = document.getElementById("operationCsvFiles");
+const operationCsvStatusEl = document.getElementById("operationCsvStatus");
+const operationCsvResultEl = document.getElementById("operationCsvResult");
+const operationCsvSummaryEl = document.getElementById("operationCsvSummary");
+const operationCsvIssuesEl = document.getElementById("operationCsvIssues");
 const maintenanceNoteModalEl = document.getElementById("maintenanceNoteModal");
 const maintenanceNoteModalDayEl = document.getElementById("maintenanceNoteModalDay");
 const maintenanceNoteModalItemsEl = document.getElementById("maintenanceNoteModalItems");
@@ -244,6 +253,8 @@ const state = {
   driverStorageMap: {}
 };
 let maintenanceNoteDialogResolve = null;
+let operationCsvResult = null;
+let operationCsvJob = null;
 
 function getSelectedFiscalYearStart() {
   const year = Number(monthEl.value);
@@ -659,66 +670,6 @@ function escapeCsvValue(value) {
 
 function serializeCsv(rows) {
   return rows.map((row) => row.map((value) => escapeCsvValue(value)).join(",")).join("\r\n");
-}
-
-function parseCsv(text) {
-  const rows = [];
-  let row = [];
-  let value = "";
-  let inQuotes = false;
-
-  for (let index = 0; index < text.length; index += 1) {
-    const char = text[index];
-
-    if (inQuotes) {
-      if (char === "\"") {
-        if (text[index + 1] === "\"") {
-          value += "\"";
-          index += 1;
-        } else {
-          inQuotes = false;
-        }
-      } else {
-        value += char;
-      }
-      continue;
-    }
-
-    if (char === "\"") {
-      inQuotes = true;
-      continue;
-    }
-
-    if (char === ",") {
-      row.push(value);
-      value = "";
-      continue;
-    }
-
-    if (char === "\r" || char === "\n") {
-      row.push(value);
-      rows.push(row);
-      row = [];
-      value = "";
-      if (char === "\r" && text[index + 1] === "\n") {
-        index += 1;
-      }
-      continue;
-    }
-
-    value += char;
-  }
-
-  if (inQuotes) {
-    throw new Error("CSVの引用符が閉じられていません");
-  }
-
-  if (value || row.length) {
-    row.push(value);
-    rows.push(row);
-  }
-
-  return rows.filter((csvRow) => csvRow.some((cell) => cell !== ""));
 }
 
 async function loadReferenceOptions() {
@@ -1637,6 +1588,90 @@ function toWeekdayLabel(year, month, day) {
   return labels[dayOfWeek];
 }
 
+function renderOperationCsv() {
+  const result = operationCsvResult;
+  const vehicle = operationIdentityKey(vehicleEl.value);
+  const driver = operationIdentityKey(driverEl.value);
+  const assignedDays = new Set();
+  const monthlyCounts = [];
+  if (result) {
+    for (const month of [...result.months.keys()].sort()) {
+      const assignments = result.months.get(month).filter((entry) => entry.vehicle === vehicle && entry.driver === driver);
+      monthlyCounts.push(`${month} ${assignments.length}日`);
+      if (month === state.activeMonthKey) {
+        assignments.forEach(({ day }) => assignedDays.add(day));
+      }
+    }
+    const selection = vehicle && driver
+      ? `車番 ${vehicleEl.value}・${driverEl.value}の丸`
+      : "月別の丸を確認するには車番と運転者を選択してください";
+    operationCsvSummaryEl.textContent = `取込ファイル ${result.fileNames.join("、")} ／ ${selection} ／ ${monthlyCounts.join("、")}。丸は点検担当日の目印です。`;
+  }
+
+  datesRowEl.querySelectorAll(".operation-day-marker").forEach((marker) => marker.remove());
+  for (const cell of datesRowEl.querySelectorAll("th[data-day]")) {
+    if (!assignedDays.has(Number(cell.dataset.day))) continue;
+    const marker = document.createElement("span");
+    marker.className = "operation-day-marker";
+    marker.setAttribute("role", "img");
+    marker.setAttribute("aria-label", "点検担当日");
+    cell.append(marker);
+  }
+}
+
+function setOperationCsvResult(result) {
+  operationCsvResult = result;
+  const issues = result?.issues || [];
+  operationCsvIssuesEl.open = false;
+  operationCsvIssuesEl.hidden = !issues.length;
+  operationCsvIssuesEl.querySelector("summary").textContent = `担当者を判定できなかった車両・日付 ${issues.length}件`;
+  operationCsvIssuesEl.querySelector("ul").replaceChildren(...issues.map((issue) => {
+    const item = document.createElement("li");
+    item.textContent = issue;
+    return item;
+  }));
+  operationCsvResultEl.hidden = !result;
+  if (!result) operationCsvSummaryEl.textContent = "";
+  renderOperationCsv();
+}
+
+function setOperationCsvStatus(message) {
+  operationCsvStatusEl.textContent = message;
+  operationCsvStatusEl.hidden = !message;
+}
+
+function clearOperationCsv() {
+  operationCsvJob = null;
+  operationCsvImportEl.disabled = false;
+  operationCsvClearEl.disabled = true;
+  setOperationCsvStatus("");
+  setOperationCsvResult(null);
+}
+
+async function applyOperationCsv(files) {
+  const job = {};
+  operationCsvJob = job;
+  operationCsvImportEl.disabled = true;
+  operationCsvClearEl.disabled = true;
+  setOperationCsvStatus("運行CSVを確認しています…");
+  try {
+    const result = await importOperationCsvFiles(files);
+    if (operationCsvJob !== job) return;
+    setOperationCsvResult(result);
+    setOperationCsvStatus("運行CSVを反映しました。");
+  } catch (error) {
+    if (operationCsvJob !== job) return;
+    const previous = operationCsvResult ? " 前回の反映結果を表示しています。" : "";
+    setOperationCsvStatus(`運行CSVの取込に失敗しました。${error.message}${previous}`);
+  } finally {
+    if (operationCsvJob === job) {
+      operationCsvJob = null;
+      operationCsvImportEl.disabled = false;
+      operationCsvClearEl.disabled = !operationCsvResult;
+    }
+  }
+}
+
 function renderDays() {
   datesRowEl.innerHTML = '<th colspan="4" rowspan="2">点検個所</th><th colspan="4" rowspan="2" class="content-head"><div class="content-head-inner"><span class="content-title">点検内容</span><span class="day-mark-stack"><span class="day-mark-cell">日</span><span class="day-mark-cell">曜</span></span></div></th>';
   daysRowEl.innerHTML = "";
@@ -1677,6 +1712,7 @@ function renderDays() {
     }
     daysRowEl.append(dowTh);
   }
+  renderOperationCsv();
 }
 
 function syncToolbarWidth() {
@@ -4189,6 +4225,18 @@ driverEl.addEventListener("change", () => {
   setStamp("maintenanceManager", "");
 });
 window.addEventListener("resize", syncToolbarWidth);
+
+operationCsvImportEl.disabled = false;
+operationCsvImportEl.addEventListener("click", () => operationCsvFilesEl.click());
+operationCsvFilesEl.addEventListener("change", () => {
+  const files = Array.from(operationCsvFilesEl.files);
+  operationCsvFilesEl.value = "";
+  if (files.length) void applyOperationCsv(files);
+});
+operationCsvClearEl.addEventListener("click", clearOperationCsv);
+window.addEventListener("pagehide", (event) => {
+  if (event.persisted) clearOperationCsv();
+});
 
 document.getElementById("loadBtn").addEventListener("click", () => {
   loadRecord().catch((err) => setStatus(`読込失敗: ${err.message}`, true));
