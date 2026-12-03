@@ -1321,6 +1321,7 @@ async function markHolidayForDay(day) {
   applyHolidayChecks(day);
   setBottomStampByDay(day, "");
   setHolidayHeaderState(day, true);
+  renderOperationCsv();
   renderMaintenanceRecordCell();
   renderMonthTabs();
   setStatus(`${day}日を休日に設定しました。保存すると反映されます。`);
@@ -1517,6 +1518,7 @@ function fillBlankChecksForWorkingDays() {
   }
 
   if (updatedCount > 0) {
+    renderOperationCsv();
     renderMaintenanceRecordCell();
     renderMonthTabs();
   }
@@ -1619,18 +1621,33 @@ function renderOperationCsv() {
   if (!result) return;
 
   const vehicle = operationIdentityKey(vehicleEl.value);
-  const assignedDays = result.months.get(state.activeMonthKey)?.get(vehicle) || new Set();
-  const monthlyCounts = [...result.months.keys()].sort().map((month) =>
-    `${month} ${result.months.get(month).get(vehicle)?.size || 0}日`);
-  const selection = vehicle ? `車番 ${vehicleEl.value}の運行日` : "車番を選択してください";
-  operationCsvSummaryEl.textContent = `取込ファイル ${result.fileNames.join("、")} ／ ${selection} ／ ${monthlyCounts.join("、")}。丸は車両が運行した日です。`;
+  const driver = operationIdentityKey(driverEl.value);
+  const showAll = isSummaryView();
+  const csvOnly = state.view.csvOnly;
+  const monthlyCounts = [];
+  let markedDays = new Set();
+  for (const month of [...result.months.keys()].sort()) {
+    const operationDays = result.months.get(month).get(vehicle) || new Set();
+    const driverOperationDays = result.driversByMonth.get(month)?.get(vehicle)?.get(driver)?.days;
+    const activeMonth = month === state.activeMonthKey;
+    const record = activeMonth ? state : state.recordsByMonth[month];
+    const days = showAll ? operationDays : new Set([...operationDays].filter((day) =>
+      driverOperationDays?.has(day) || (!csvOnly && record && !record.holidayDays.includes(day) && dayHasAnyInspectionInput(record, day))));
+    if (activeMonth) markedDays = days;
+    monthlyCounts.push(`${month} ${days.size}日`);
+  }
+  const selection = vehicle ? `車番 ${vehicleEl.value}・${driverEl.value || "全運転者"}` : "車番を選択してください";
+  const description = showAll ? "車両の全運行日"
+    : csvOnly ? "選んだ運転者がCSV上でその車両を運行した日"
+      : "車両の運行日のうち、選んだ運転者の点検入力またはCSVの運行記録がある日";
+  operationCsvSummaryEl.textContent = `取込ファイル ${result.fileNames.join("、")} ／ ${selection} ／ ${monthlyCounts.join("、")}。丸は${description}に表示します。`;
 
   for (const cell of datesRowEl.querySelectorAll("th[data-day]")) {
-    if (!assignedDays.has(Number(cell.dataset.day))) continue;
+    if (!markedDays.has(Number(cell.dataset.day))) continue;
     const marker = document.createElement("span");
     marker.className = "operation-day-marker";
     marker.setAttribute("role", "img");
-    marker.setAttribute("aria-label", "車両の運行日");
+    marker.setAttribute("aria-label", showAll ? "車両の運行日" : "車両の運行日・選択した運転者に該当");
     cell.append(marker);
   }
 }
@@ -1752,7 +1769,7 @@ function showHelp() {
   const message = [
     "全運転者では車両の記録をまとめて確認できます。編集・保存は個別の運転者を選んでください。",
     "個別表示では日付を押すと休日を設定・解除できます。",
-    "運行CSVの丸は車両の運行日です。運転者を切り替えても丸は変わりません。"
+    "丸は運行CSVの運行日に表示します。個別表示では、選んだ運転者の点検入力またはCSVの運行記録がある日に表示します。"
   ].join("\n");
   setStatus(message);
   void alertInPage(message);
@@ -1803,6 +1820,7 @@ function renderBody() {
           }
           if (previous === "▲" && !getTriangleItemsForDay(day).length) delete state.maintenanceRecordsByDay[day];
           setCheckCellState(td, next, false);
+          renderOperationCsv();
           renderMaintenanceRecordCell();
           renderMonthTabs();
         });
