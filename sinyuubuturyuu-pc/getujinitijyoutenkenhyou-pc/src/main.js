@@ -64,6 +64,8 @@ const MAINTENANCE_BULK_STAMP_CLICK_COUNT = 5;
 const MAINTENANCE_BULK_STAMP_CLICK_TIMEOUT_MS = 2000;
 const OPERATION_BULK_CHECK_CLICK_COUNT = 5;
 const OPERATION_BULK_CHECK_CLICK_TIMEOUT_MS = 2000;
+const DAILY_BULK_CHECK_CLICK_COUNT = 5;
+const DAILY_BULK_CHECK_WINDOW_MS = 2000;
 const EXCEL_CUSTOM_STAMP_ASSETS = {
   "若本:small": new URL("./assets/wakamoto-stamp.svg", import.meta.url).href
 };
@@ -73,6 +75,8 @@ let maintenanceManagerClickCount = 0;
 let maintenanceManagerClickResetTimer = null;
 let operationManagerClickCount = 0;
 let operationManagerClickResetTimer = null;
+let dailyBulkCheckClicks = null;
+const dailyBulkCheckHistory = new Map();
 
 const firebaseConfig = getRuntimeFirebaseConfig(window.APP_FIREBASE_CONFIG || {
   apiKey: "AIzaSyCUhbTrb3c5wN3zeJkFHzYvdWtN777hpNk",
@@ -1306,6 +1310,8 @@ function syncHolidayChecks() {
 
 async function markHolidayForDay(day) {
   if (!canEditInspection()) return;
+  dailyBulkCheckClicks = null;
+  dailyBulkCheckHistory.delete(`${state.activeMonthKey}/${day}`);
   if (isHolidayDay(day)) {
     state.holidayDays = state.holidayDays.filter((holidayDay) => holidayDay !== day);
     clearHolidayChecks(day);
@@ -1494,27 +1500,26 @@ function toggleBottomStampByDay(day, value) {
   renderMonthTabs();
 }
 
+function fillBlankChecksForDay(day, filledKeys) {
+  if (isHolidayDay(day)) return 0;
+  let updatedCount = 0;
+  for (let itemIndex = 0; itemIndex < getInspectionItemCount(); itemIndex += 1) {
+    const key = checkKey(itemIndex, day);
+    if (state.checks[key]) continue;
+    state.checks[key] = "レ";
+    const cell = bodyEl.querySelector(`[data-check-key="${key}"]`);
+    setCheckCellState(cell, "レ", false);
+    filledKeys?.add(key);
+    updatedCount += 1;
+  }
+  return updatedCount;
+}
+
 function fillBlankChecksForWorkingDays() {
   const daysInMonth = getDaysInSelectedMonth();
-  const itemCount = getInspectionItemCount();
   let updatedCount = 0;
-
   for (let day = 1; day <= daysInMonth; day += 1) {
-    if (isHolidayDay(day)) {
-      continue;
-    }
-
-    for (let itemIndex = 0; itemIndex < itemCount; itemIndex += 1) {
-      const key = checkKey(itemIndex, day);
-      if (state.checks[key]) {
-        continue;
-      }
-
-      state.checks[key] = "\u30ec";
-      const cell = bodyEl.querySelector(`[data-check-key="${key}"]`);
-      setCheckCellState(cell, "\u30ec", false);
-      updatedCount += 1;
-    }
+    updatedCount += fillBlankChecksForDay(day);
   }
 
   if (updatedCount > 0) {
@@ -1546,6 +1551,7 @@ function stampMaintenanceManagerForWorkingDays() {
 
 function handleOperationManagerClick() {
   if (!canEditInspection()) return;
+  dailyBulkCheckClicks = null;
   toggleStamp("operationManager", "\u5cb8\u7530");
   operationManagerClickCount += 1;
 
@@ -1569,6 +1575,7 @@ function handleOperationManagerClick() {
 
 function handleMaintenanceManagerClick() {
   if (!canEditInspection()) return;
+  dailyBulkCheckClicks = null;
   toggleStamp("maintenanceManager", "若本");
   maintenanceManagerClickCount += 1;
 
@@ -1769,13 +1776,59 @@ function showHelp() {
   const message = [
     "全運転者では車両の記録をまとめて確認できます。編集・保存は個別の運転者を選んでください。",
     "個別表示では日付を押すと休日を設定・解除できます。",
+    "日付列の一番上の点検セルを2秒以内に5回押すと、その日の空欄にレ点を入れます。もう一度5回押すと、一括入力したレ点を取り消します。",
     "丸は運行CSVの運行日に表示します。個別表示では、選んだ運転者の点検入力またはCSVの運行記録がある日に表示します。"
   ].join("\n");
   setStatus(message);
   void alertInPage(message);
 }
 
+function trackDailyBulkCheck(day, key, initialValue, filledKeys) {
+  const now = performance.now();
+  if (dailyBulkCheckClicks?.day !== day || now - dailyBulkCheckClicks.startedAt > DAILY_BULK_CHECK_WINDOW_MS) {
+    dailyBulkCheckClicks = {
+      day,
+      count: 0,
+      startedAt: now,
+      initialValue,
+      note: state.maintenanceRecordsByDay[day],
+      filledKeys,
+      undoTop: filledKeys?.has(key)
+    };
+  }
+  dailyBulkCheckClicks.count += 1;
+  if (dailyBulkCheckClicks.count < DAILY_BULK_CHECK_CLICK_COUNT) return null;
+  const completed = dailyBulkCheckClicks;
+  dailyBulkCheckClicks = null;
+  return completed;
+}
+
+function toggleDailyBulkCheck(day, historyKey, topKey, quickCheck) {
+  if (quickCheck.note !== undefined) state.maintenanceRecordsByDay[day] = quickCheck.note;
+  if (quickCheck.filledKeys) {
+    // The first four clicks can temporarily change the top cell before this is recognized as an undo.
+    if (quickCheck.undoTop) quickCheck.filledKeys.add(topKey);
+    let removedCount = 0;
+    for (const key of quickCheck.filledKeys) {
+      if (state.checks[key] !== "レ") continue;
+      delete state.checks[key];
+      const cell = bodyEl.querySelector(`[data-check-key="${key}"]`);
+      setCheckCellState(cell, "", false);
+      removedCount += 1;
+    }
+    dailyBulkCheckHistory.delete(historyKey);
+    setStatus(`${day}日の一括入力を${removedCount}件取り消しました。変更は保存すると反映されます。`);
+    return;
+  }
+
+  const filledKeys = new Set();
+  const updatedCount = fillBlankChecksForDay(day, filledKeys);
+  if (updatedCount) dailyBulkCheckHistory.set(historyKey, filledKeys);
+  setStatus(updatedCount ? `${day}日の空欄${updatedCount}件にレ点を入れました。保存すると反映されます。` : `${day}日に空欄はありません。`);
+}
+
 function renderBody() {
+  dailyBulkCheckClicks = null;
   bodyEl.innerHTML = "";
   const daysInMonth = getDaysInSelectedMonth();
   const itemCount = getInspectionItemCount();
@@ -1799,6 +1852,7 @@ function renderBody() {
       content.textContent = line;
       tr.append(content);
 
+      const isTopInspectionRow = rowIndex === 0;
       for (let day = 1; day <= daysInMonth; day += 1) {
         const key = checkKey(rowIndex, day);
         const td = document.createElement("td");
@@ -1808,18 +1862,29 @@ function renderBody() {
         const displayValue = isHoliday ? "" : (state.checks[key] || "");
         setCheckCellState(td, displayValue, isHoliday);
         showInspectionConflict(td, state.conflicts?.checks[key]);
+        if (isTopInspectionRow && !isSummaryView() && !state.view.csvOnly && !isHoliday) {
+          td.title = "2秒以内に5回クリックで、この日のレ点を一括入力・取消";
+        }
         td.addEventListener("click", () => {
           if (!canEditInspection() || isHolidayDay(day)) {
             return;
           }
           const previous = state.checks[key] || "";
-          const next = rotateCheck(previous);
-          state.checks[key] = next;
-          if (!next) {
-            delete state.checks[key];
-          }
-          if (previous === "▲" && !getTriangleItemsForDay(day).length) delete state.maintenanceRecordsByDay[day];
+          const historyKey = `${state.activeMonthKey}/${day}`;
+          const filledKeys = dailyBulkCheckHistory.get(historyKey);
+          if (!isTopInspectionRow) dailyBulkCheckClicks = null;
+          const quickCheck = isTopInspectionRow ? trackDailyBulkCheck(day, key, previous, filledKeys) : null;
+          const next = quickCheck ? quickCheck.initialValue : rotateCheck(previous);
+          if (next) state.checks[key] = next;
+          else delete state.checks[key];
           setCheckCellState(td, next, false);
+          if (quickCheck) {
+            toggleDailyBulkCheck(day, historyKey, key, quickCheck);
+          } else {
+            filledKeys?.delete(key);
+            if (filledKeys?.size === 0) dailyBulkCheckHistory.delete(historyKey);
+            if (previous === "▲" && !getTriangleItemsForDay(day).length) delete state.maintenanceRecordsByDay[day];
+          }
           renderOperationCsv();
           renderMaintenanceRecordCell();
           renderMonthTabs();
@@ -4137,6 +4202,7 @@ function newDriverOptions() {
 
 function updateInspectionControls() {
   const locked = state.busy || Boolean(maintenanceNoteDialogResolve);
+  if (locked) dailyBulkCheckClicks = null;
   const hasVehicle = Boolean(state.view.vehicle);
   monthEl.disabled = locked;
   vehicleEl.disabled = locked || state.referenceLoading;
@@ -4185,6 +4251,7 @@ function contributorsForMonth(monthKey) {
 }
 
 function applyInspectionView(next, monthKey, records = null) {
+  dailyBulkCheckHistory.clear();
   state.view = next;
   syncInspectionSelectors();
   const selected = next.csvOnly ? undefined : savedDriverForName(state.vehicleDrivers, next.driver);
