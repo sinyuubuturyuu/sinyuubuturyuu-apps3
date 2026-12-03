@@ -15,7 +15,8 @@ import {
   where
 } from "https://www.gstatic.com/firebasejs/12.2.1/firebase-firestore.js";
 import { parseCsv } from "./csv.js";
-import { importOperationCsvFiles, operationIdentityKey } from "./operation-csv.js";
+import { importOperationCsvFiles, operationDriversForMonths, operationIdentityKey } from "./operation-csv.js";
+import { CONFLICT_MARK, layoutDriverNames, summarizeVehicleMonth } from "./vehicle-inspection-summary.js";
 
 const CHECK_STATES = ["", "レ", "☓", "▲"];
 const HOLIDAY_MARK = "休";
@@ -25,6 +26,7 @@ const EXCEL_TEMPLATE_API_PATH = "/api/excel-template";
 const EXCEL_MIME_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const EXCEL_RESTORE_SHEET_NAME = "復元データ";
 const EXCEL_RESTORE_SCHEMA = "sinyuubuturyuu-monthly-inspection";
+const EXCEL_SUMMARY_SCHEMA = "sinyuubuturyuu-vehicle-inspection-summary";
 const EXCEL_RESTORE_SCHEMA_VERSION = 1;
 const EXCEL_RESTORE_CHUNK_SIZE = 30000;
 const EXCEL_REFERENCE_SHEET_NAME = "3月";
@@ -203,6 +205,12 @@ const INSPECTION_ITEM_LABELS = GROUPS.flatMap((group) => group.contents);
 const monthEl = document.getElementById("month");
 const vehicleEl = document.getElementById("vehicle");
 const driverEl = document.getElementById("driver");
+const newDriverBtnEl = document.getElementById("newDriverBtn");
+const newDriverDialogEl = document.getElementById("newDriverDialog");
+const newDriverSelectEl = document.getElementById("newDriverSelect");
+const loadBtnEl = document.getElementById("loadBtn");
+const saveBtnEl = document.getElementById("saveBtn");
+const summaryNoticeEl = document.getElementById("summaryNotice");
 const monthTextEl = document.getElementById("monthText");
 const vehicleTextEl = document.getElementById("vehicleText");
 const driverTextEl = document.getElementById("driverText");
@@ -247,7 +255,13 @@ const state = {
   activeMonthKey: formatMonthKey(Number(monthEl.value) || 2026, 4),
   activeFiscalYearStart: null,
   recordsByMonth: {},
-  suppressMonthInputSync: false,
+  savedMonths: {},
+  vehicleDrivers: new Map(),
+  view: { year: monthEl.value, vehicle: "", driver: "" },
+  conflicts: null,
+  driverNames: [],
+  busy: false,
+  referenceLoading: true,
   vehicleOptions: [],
   driverOptions: [],
   driverStorageMap: {}
@@ -674,7 +688,6 @@ function serializeCsv(rows) {
 
 async function loadReferenceOptions() {
   const selectedVehicle = normalizeVehicleValue(vehicleEl.value);
-  const selectedDriver = normalizeDriverDisplayName(driverEl.value);
   const localOptions = getLocalSharedOptions();
   const localDrivers = localOptions.rawDrivers.map((value) => {
     rememberDriverStorageValue(value);
@@ -712,11 +725,6 @@ async function loadReferenceOptions() {
     state.driverOptions = sortDriverOptions(drivers);
 
     setSelectOptions(vehicleEl, state.vehicleOptions, "車番を選択", selectedVehicle, normalizeVehicleValue);
-    setSelectOptions(driverEl, state.driverOptions, "運転者を選択", selectedDriver, normalizeDriverDisplayName);
-
-    vehicleEl.disabled = false;
-    driverEl.disabled = false;
-    syncHeaderInfo();
 
     if ((!vehicleDocExists || !driverDocExists) && !localOptions.vehicles.length && !localOptions.rawDrivers.length) {
       setStatus(
@@ -744,10 +752,6 @@ async function loadReferenceOptions() {
     state.vehicleOptions = sortOptions(localOptions.vehicles);
     state.driverOptions = sortDriverOptions(localDrivers);
     setSelectOptions(vehicleEl, state.vehicleOptions, "車番を選択", selectedVehicle, normalizeVehicleValue);
-    setSelectOptions(driverEl, state.driverOptions, "運転者を選択", selectedDriver, normalizeDriverDisplayName);
-    vehicleEl.disabled = false;
-    driverEl.disabled = false;
-    syncHeaderInfo();
 
     if (state.vehicleOptions.length || state.driverOptions.length) {
       setStatus(`ローカル設定を読み込みました。クラウド候補の取得には失敗しました: ${error.message}`, true);
@@ -755,6 +759,9 @@ async function loadReferenceOptions() {
     }
 
     setStatus(`候補一覧の取得に失敗しました: ${error.message}`, true);
+  } finally {
+    state.referenceLoading = false;
+    updateInspectionControls();
   }
 }
 
@@ -810,7 +817,9 @@ function cloneRecordState(recordState = {}, monthKey = "") {
     maintenanceBottomByDay: { ...(recordState.maintenanceBottomByDay || {}) },
     maintenanceRecordsByDay: { ...(recordState.maintenanceRecordsByDay || {}) },
     holidayDays: Array.isArray(recordState.holidayDays) ? [...recordState.holidayDays] : [],
-    loadedDocId: recordState.loadedDocId || null
+    loadedDocId: recordState.loadedDocId || null,
+    conflicts: recordState.conflicts || null,
+    driverNames: recordState.driverNames || []
   };
 }
 
@@ -851,7 +860,9 @@ function snapshotCurrentMonthState() {
     maintenanceBottomByDay: state.maintenanceBottomByDay,
     maintenanceRecordsByDay: state.maintenanceRecordsByDay,
     holidayDays: state.holidayDays,
-    loadedDocId: state.loadedDocId
+    loadedDocId: state.loadedDocId,
+    conflicts: state.conflicts,
+    driverNames: state.driverNames
   }, monthKey);
 }
 
@@ -873,6 +884,8 @@ function applyMonthRecordState(monthKey, recordState = createEmptyMonthRecordSta
   state.maintenanceRecordsByDay = nextRecord.maintenanceRecordsByDay;
   state.holidayDays = nextRecord.holidayDays;
   state.loadedDocId = nextRecord.loadedDocId;
+  state.conflicts = nextRecord.conflicts;
+  state.driverNames = nextRecord.driverNames;
 }
 
 function getRecordStateForMonth(monthKey) {
@@ -880,10 +893,8 @@ function getRecordStateForMonth(monthKey) {
 }
 
 function setMonthInputValue(monthKey) {
-  state.suppressMonthInputSync = true;
   const { year, month } = parseYearMonthKey(monthKey);
   monthEl.value = String(getFiscalYearStartYear(year, month));
-  state.suppressMonthInputSync = false;
 }
 
 function monthRecordHasContent(recordState = {}) {
@@ -981,7 +992,7 @@ function renderMonthTabs() {
     const monthRecord = entry.monthKey === state.activeMonthKey
       ? snapshotCurrentMonthState()
       : state.recordsByMonth[entry.monthKey];
-    const isComplete = isMonthRecordComplete(entry.monthKey, monthRecord);
+    const isComplete = !isSummaryView() && isMonthRecordComplete(entry.monthKey, monthRecord);
     const hasContent = monthRecordHasContent(monthRecord);
     if (isComplete) {
       button.classList.add("is-complete");
@@ -994,11 +1005,11 @@ function renderMonthTabs() {
     button.textContent = `${entry.month}月`;
     const statusLabel = isComplete
       ? "点検・押印すべて入力済み"
-      : (hasContent ? "入力あり・未完了" : "未入力");
+      : (hasContent ? (isSummaryView() ? "入力あり" : "入力あり・未完了") : "未入力");
     button.setAttribute("aria-label", `${entry.month}月 ${statusLabel}`);
     button.title = statusLabel;
     button.addEventListener("click", () => {
-      switchActiveMonth(entry.monthKey);
+      if (!state.busy && !maintenanceNoteDialogResolve) switchActiveMonth(entry.monthKey);
     });
     monthTabsEl.append(button);
   });
@@ -1024,6 +1035,7 @@ function switchActiveMonth(monthKey, options = {}) {
   setStamp("operationManager", state.operationManager);
   setStamp("maintenanceManager", state.maintenanceManager);
   syncToolbarWidth();
+  updateInspectionControls();
 
   if (!keepStatus) {
     setStatus("");
@@ -1044,34 +1056,28 @@ function normalizeMaintenanceRecordValue(value) {
 
 function sanitizeMaintenanceRecordsByDay(recordsByDay = {}) {
   return Object.fromEntries(
-    Object.entries(recordsByDay).filter(([, value]) => normalizeMaintenanceRecordValue(value))
+    Object.entries(recordsByDay || {}).filter(([, value]) => normalizeMaintenanceRecordValue(value))
   );
 }
 
 function getMaintenanceRecordsByDayFromSource(source = {}) {
-  return sanitizeMaintenanceRecordsByDay({
-    ...(source.maintenanceRecordsByDay || {}),
-    ...(source.maintenanceNotesByDay || {})
-  });
+  const records = sanitizeMaintenanceRecordsByDay(source.maintenanceRecordsByDay);
+  for (const [day, note] of Object.entries(sanitizeMaintenanceRecordsByDay(source.maintenanceNotesByDay))) {
+    if (!records[day]) records[day] = note;
+    else if (records[day] !== note) records[day] = `${records[day]}\n${note}`;
+  }
+  return records;
 }
 
 function getTriangleItemsForDay(day) {
   return INSPECTION_ITEM_LABELS.filter((label, rowIndex) => state.checks[checkKey(rowIndex, day)] === "▲");
 }
 
-function syncMaintenanceRecordsByDay() {
-  state.maintenanceRecordsByDay = Object.fromEntries(
-    Object.entries(state.maintenanceRecordsByDay).filter(([dayText, value]) => {
-      const day = Number(dayText);
-      return day >= 1 && day <= getDaysInSelectedMonth() && getTriangleItemsForDay(day).length && normalizeMaintenanceRecordValue(value);
-    })
-  );
-}
-
 function closeMaintenanceNoteDialog(result = null) {
   maintenanceNoteModalEl.hidden = true;
   const resolve = maintenanceNoteDialogResolve;
   maintenanceNoteDialogResolve = null;
+  updateInspectionControls();
   if (resolve) {
     resolve(result);
   }
@@ -1094,6 +1100,7 @@ function openMaintenanceNoteDialog(day, triangleItems) {
 
   return new Promise((resolve) => {
     maintenanceNoteDialogResolve = resolve;
+    updateInspectionControls();
   });
 }
 
@@ -1120,21 +1127,17 @@ async function promptMaintenanceRecordForDay(day) {
 }
 
 function getMaintenanceRecordEntries() {
-  syncMaintenanceRecordsByDay();
   const entries = [];
   const daysInMonth = getDaysInSelectedMonth();
 
   for (let day = 1; day <= daysInMonth; day += 1) {
     const triangleItems = getTriangleItemsForDay(day);
-    if (!triangleItems.length) {
-      continue;
-    }
-
     const savedRecord = normalizeMaintenanceRecordValue(state.maintenanceRecordsByDay[String(day)] || "");
+    if (!triangleItems.length && !savedRecord) continue;
     const inspectionText = triangleItems.join("、");
     entries.push({
       day,
-      text: savedRecord ? `${inspectionText} ${savedRecord}` : inspectionText,
+      text: [inspectionText, savedRecord].filter(Boolean).join(" "),
       hasSavedRecord: Boolean(savedRecord)
     });
   }
@@ -1164,8 +1167,13 @@ function renderMaintenanceRecordCell() {
       entry.classList.add("is-fallback");
     }
     entry.textContent = `${day}日 ${text}`;
+    if (isSummaryView() || !getTriangleItemsForDay(day).length) {
+      list.append(entry);
+      return;
+    }
     entry.title = `${day}日の整備記録を入力・訂正`;
     entry.addEventListener("click", async () => {
+      if (!canEditInspection()) return;
       const updated = await promptMaintenanceRecordForDay(day);
       if (!updated) {
         return;
@@ -1297,11 +1305,11 @@ function syncHolidayChecks() {
 }
 
 async function markHolidayForDay(day) {
+  if (!canEditInspection()) return;
   if (isHolidayDay(day)) {
     state.holidayDays = state.holidayDays.filter((holidayDay) => holidayDay !== day);
     clearHolidayChecks(day);
     setHolidayHeaderState(day, false);
-    syncMaintenanceRecordsByDay();
     renderMaintenanceRecordCell();
     setStatus(`${day}日の休日設定を解除しました。保存すると反映されます。`);
     renderMonthTabs();
@@ -1309,10 +1317,10 @@ async function markHolidayForDay(day) {
   }
 
   state.holidayDays = [...state.holidayDays, day].sort((left, right) => left - right);
+  if (getTriangleItemsForDay(day).length) delete state.maintenanceRecordsByDay[day];
   applyHolidayChecks(day);
   setBottomStampByDay(day, "");
   setHolidayHeaderState(day, true);
-  syncMaintenanceRecordsByDay();
   renderMaintenanceRecordCell();
   renderMonthTabs();
   setStatus(`${day}日を休日に設定しました。保存すると反映されます。`);
@@ -1443,7 +1451,20 @@ function setStamp(target, value) {
     maintenanceManager: "maintenanceManagerSlot"
   };
   const slot = document.getElementById(idMap[target]);
-  slot.innerHTML = createHanko(value, "large");
+  const conflict = state.conflicts?.stamps[target];
+  slot.innerHTML = conflict ? CONFLICT_MARK : createHanko(value, "large");
+  showInspectionConflict(slot, conflict);
+}
+
+function showInspectionConflict(cell, values) {
+  cell.classList.toggle("is-conflict", Boolean(values));
+  if (values) {
+    cell.title = `競合（${values.join(" / ")}）`;
+    cell.setAttribute("aria-label", cell.title);
+  } else {
+    cell.removeAttribute("title");
+    cell.removeAttribute("aria-label");
+  }
 }
 
 function setBottomStampByDay(day, value) {
@@ -1496,7 +1517,6 @@ function fillBlankChecksForWorkingDays() {
   }
 
   if (updatedCount > 0) {
-    syncMaintenanceRecordsByDay();
     renderMaintenanceRecordCell();
     renderMonthTabs();
   }
@@ -1523,6 +1543,7 @@ function stampMaintenanceManagerForWorkingDays() {
 }
 
 function handleOperationManagerClick() {
+  if (!canEditInspection()) return;
   toggleStamp("operationManager", "\u5cb8\u7530");
   operationManagerClickCount += 1;
 
@@ -1545,6 +1566,7 @@ function handleOperationManagerClick() {
 }
 
 function handleMaintenanceManagerClick() {
+  if (!canEditInspection()) return;
   toggleStamp("maintenanceManager", "若本");
   maintenanceManagerClickCount += 1;
 
@@ -1574,8 +1596,11 @@ function renderBottomStampRow() {
     const cell = document.createElement("td");
     cell.className = "bottom-day-cell";
     cell.dataset.bottomDay = String(day);
-    cell.innerHTML = createHanko(state.maintenanceBottomByDay[String(day)] || "", "small");
+    const conflict = state.conflicts?.stamps[day];
+    cell.innerHTML = conflict ? CONFLICT_MARK : createHanko(state.maintenanceBottomByDay[String(day)] || "", "small");
+    showInspectionConflict(cell, conflict);
     cell.addEventListener("click", () => {
+      if (!canEditInspection()) return;
       toggleBottomStampByDay(day, "若本");
     });
     maintenanceFooterRowEl.insertBefore(cell, maintenanceRecordFooterCell);
@@ -1590,31 +1615,22 @@ function toWeekdayLabel(year, month, day) {
 
 function renderOperationCsv() {
   const result = operationCsvResult;
-  const vehicle = operationIdentityKey(vehicleEl.value);
-  const driver = operationIdentityKey(driverEl.value);
-  const assignedDays = new Set();
-  const monthlyCounts = [];
-  if (result) {
-    for (const month of [...result.months.keys()].sort()) {
-      const assignments = result.months.get(month).filter((entry) => entry.vehicle === vehicle && entry.driver === driver);
-      monthlyCounts.push(`${month} ${assignments.length}日`);
-      if (month === state.activeMonthKey) {
-        assignments.forEach(({ day }) => assignedDays.add(day));
-      }
-    }
-    const selection = vehicle && driver
-      ? `車番 ${vehicleEl.value}・${driverEl.value}の丸`
-      : "月別の丸を確認するには車番と運転者を選択してください";
-    operationCsvSummaryEl.textContent = `取込ファイル ${result.fileNames.join("、")} ／ ${selection} ／ ${monthlyCounts.join("、")}。丸は点検担当日の目印です。`;
-  }
-
   datesRowEl.querySelectorAll(".operation-day-marker").forEach((marker) => marker.remove());
+  if (!result) return;
+
+  const vehicle = operationIdentityKey(vehicleEl.value);
+  const assignedDays = result.months.get(state.activeMonthKey)?.get(vehicle) || new Set();
+  const monthlyCounts = [...result.months.keys()].sort().map((month) =>
+    `${month} ${result.months.get(month).get(vehicle)?.size || 0}日`);
+  const selection = vehicle ? `車番 ${vehicleEl.value}の運行日` : "車番を選択してください";
+  operationCsvSummaryEl.textContent = `取込ファイル ${result.fileNames.join("、")} ／ ${selection} ／ ${monthlyCounts.join("、")}。丸は車両が運行した日です。`;
+
   for (const cell of datesRowEl.querySelectorAll("th[data-day]")) {
     if (!assignedDays.has(Number(cell.dataset.day))) continue;
     const marker = document.createElement("span");
     marker.className = "operation-day-marker";
     marker.setAttribute("role", "img");
-    marker.setAttribute("aria-label", "点検担当日");
+    marker.setAttribute("aria-label", "車両の運行日");
     cell.append(marker);
   }
 }
@@ -1624,7 +1640,7 @@ function setOperationCsvResult(result) {
   const issues = result?.issues || [];
   operationCsvIssuesEl.open = false;
   operationCsvIssuesEl.hidden = !issues.length;
-  operationCsvIssuesEl.querySelector("summary").textContent = `担当者を判定できなかった車両・日付 ${issues.length}件`;
+  operationCsvIssuesEl.querySelector("summary").textContent = `運行日を判定できなかった行 ${issues.length}件`;
   operationCsvIssuesEl.querySelector("ul").replaceChildren(...issues.map((issue) => {
     const item = document.createElement("li");
     item.textContent = issue;
@@ -1632,7 +1648,12 @@ function setOperationCsvResult(result) {
   }));
   operationCsvResultEl.hidden = !result;
   if (!result) operationCsvSummaryEl.textContent = "";
-  renderOperationCsv();
+  if (state.view.csvOnly && !csvDriversForScope().has(operationIdentityKey(state.view.driver))) {
+    applyInspectionView({ ...state.view, driver: "", csvOnly: false }, state.activeMonthKey);
+  } else {
+    syncInspectionSelectors();
+    renderOperationCsv();
+  }
 }
 
 function setOperationCsvStatus(message) {
@@ -1692,7 +1713,12 @@ function renderDays() {
     dateTh.className = "day holiday-trigger";
     dateTh.dataset.day = String(day);
     dateTh.textContent = String(day);
-    dateTh.title = `${day}日を休日に設定`;
+    if (state.conflicts?.holidays.includes(day)) {
+      dateTh.classList.add("is-conflict");
+      dateTh.title = "休日設定と点検記録が競合しています";
+    } else if (!isSummaryView()) {
+      dateTh.title = `${day}日を休日に設定`;
+    }
     dateTh.addEventListener("click", () => {
       void markHolidayForDay(day);
     });
@@ -1702,7 +1728,7 @@ function renderDays() {
     dowTh.className = "day holiday-trigger";
     dowTh.dataset.day = String(day);
     dowTh.textContent = toWeekdayLabel(year, month, day);
-    dowTh.title = `${day}日を休日に設定`;
+    if (!isSummaryView()) dowTh.title = `${day}日を休日に設定`;
     dowTh.addEventListener("click", () => {
       void markHolidayForDay(day);
     });
@@ -1724,8 +1750,9 @@ function syncToolbarWidth() {
 
 function showHelp() {
   const message = [
-    "日付を押すと休日の設定になります。もう一度押すと解除できます。",
-    "読込、保存はFirebaseのデータに読込、保存されます。"
+    "全運転者では車両の記録をまとめて確認できます。編集・保存は個別の運転者を選んでください。",
+    "個別表示では日付を押すと休日を設定・解除できます。",
+    "運行CSVの丸は車両の運行日です。運転者を切り替えても丸は変わりません。"
   ].join("\n");
   setStatus(message);
   void alertInPage(message);
@@ -1763,16 +1790,18 @@ function renderBody() {
         const isHoliday = isHolidayDay(day);
         const displayValue = isHoliday ? "" : (state.checks[key] || "");
         setCheckCellState(td, displayValue, isHoliday);
+        showInspectionConflict(td, state.conflicts?.checks[key]);
         td.addEventListener("click", () => {
-          if (isHolidayDay(day)) {
+          if (!canEditInspection() || isHolidayDay(day)) {
             return;
           }
-          const next = rotateCheck(state.checks[key] || "");
+          const previous = state.checks[key] || "";
+          const next = rotateCheck(previous);
           state.checks[key] = next;
           if (!next) {
             delete state.checks[key];
           }
-          syncMaintenanceRecordsByDay();
+          if (previous === "▲" && !getTriangleItemsForDay(day).length) delete state.maintenanceRecordsByDay[day];
           setCheckCellState(td, next, false);
           renderMaintenanceRecordCell();
           renderMonthTabs();
@@ -1797,10 +1826,23 @@ function renderBody() {
 }
 
 function syncHeaderInfo() {
+  document.body.classList.toggle("is-csv-driver-view", Boolean(state.view.csvOnly));
   const month = state.activeMonthKey ? String(parseYearMonthKey(state.activeMonthKey).month) : "";
   monthTextEl.textContent = month ? String(Number(month)) : "-";
   vehicleTextEl.textContent = vehicleEl.value.trim() || "-";
-  driverTextEl.textContent = stripDriverReading(driverEl.value) || "-";
+  driverTextEl.textContent = stripDriverReading(driverEl.value) || "全運転者";
+  summaryNoticeEl.hidden = (!isSummaryView() && !state.view.csvOnly) || !vehicleEl.value;
+  if (state.view.csvOnly) {
+    summaryNoticeEl.textContent = "運行CSVにある運転者です。この車両・年度の点検記録はありません。";
+    return;
+  }
+  if (!summaryNoticeEl.hidden) {
+    const hasConflicts = state.conflicts && (Object.keys(state.conflicts.checks).length
+      || Object.keys(state.conflicts.stamps).length || state.conflicts.holidays.length);
+    summaryNoticeEl.textContent = hasConflicts
+      ? "全運転者の集約表示（閲覧専用）。「競」や色付きの日付は競合です。運転者を選ぶと個別の内容を確認できます。"
+      : "全運転者の集約表示（閲覧専用）";
+  }
 }
 
 function clearLoadedDocId() {
@@ -2077,7 +2119,7 @@ async function saveExcelBlob(excelBlob, fileName, fileHandle) {
 function buildExcelFileName() {
   const fiscalYear = `${getCurrentFiscalYearStart()}年度`;
   const vehicle = sanitizeFileNamePart(vehicleEl.value, "vehicle");
-  const driver = sanitizeFileNamePart(stripDriverReading(driverEl.value), "driver");
+  const driver = sanitizeFileNamePart(stripDriverReading(driverEl.value), "全運転者");
   return `月次日常点検_${fiscalYear}_${vehicle}_${driver}.xlsx`;
 }
 
@@ -2806,7 +2848,7 @@ function getStampPlacements() {
 function getStampPlacementsForRecord(recordData = {}) {
   const placements = [];
 
-  if (recordData.operationManager) {
+  if (recordData.operationManager && !recordData.conflicts?.stamps.operationManager) {
     placements.push({
       name: recordData.operationManager,
       size: "large",
@@ -2816,7 +2858,7 @@ function getStampPlacementsForRecord(recordData = {}) {
     });
   }
 
-  if (recordData.maintenanceManager) {
+  if (recordData.maintenanceManager && !recordData.conflicts?.stamps.maintenanceManager) {
     placements.push({
       name: recordData.maintenanceManager,
       size: "large",
@@ -2828,7 +2870,7 @@ function getStampPlacementsForRecord(recordData = {}) {
 
   for (let day = 1; day <= EXCEL_DAY_COLUMNS.length; day += 1) {
     const stampName = recordData.maintenanceBottomByDay?.[String(day)];
-    if (!stampName) {
+    if (!stampName || recordData.conflicts?.stamps[day]) {
       continue;
     }
 
@@ -3125,30 +3167,109 @@ function applyHolidayStylesToWorksheetForRecord(worksheetDoc, styleFillVariantMa
   }
 }
 
-function populateExcelWorksheet(worksheetDoc, options = {}) {
-  const {
-    year = getSelectedYearMonth().year,
-    month = getSelectedYearMonth().month,
-    checks = state.checks,
-    isTemplateLayout = false
-  } = options;
+function excelTextLayout(context, stylesDoc, cellRef, wrapStyles, horizontal = "center") {
+  const { worksheetDoc, rowsMap, cellMap } = context;
+  const cell = ensureWorksheetCell(worksheetDoc, rowsMap, cellMap, cellRef);
+  const { columnNumber, rowNumber } = parseCellReference(cellRef);
+  const merge = Array.from(worksheetDoc.getElementsByTagNameNS(EXCEL_SHEET_NAMESPACE, "mergeCell"))
+    .find((node) => node.getAttribute("ref").startsWith(cellRef + ":"));
+  const end = merge ? parseCellReference(merge.getAttribute("ref").split(":")[1]).columnNumber : columnNumber;
+  const columns = Array.from(worksheetDoc.getElementsByTagNameNS(EXCEL_SHEET_NAMESPACE, "col"));
+  let width = 0;
+  for (let column = columnNumber; column <= end; column += 1) {
+    const definition = columns.find((node) => Number(node.getAttribute("min")) <= column
+      && Number(node.getAttribute("max")) >= column);
+    width += 7 * (Number(definition?.getAttribute("width")) || 8.43) + 5;
+  }
+
+  const xfs = stylesDoc.getElementsByTagNameNS(EXCEL_SHEET_NAMESPACE, "cellXfs")[0];
+  const styleIndex = Number(cell.getAttribute("s")) || 0;
+  const baseStyle = xfs.children[styleIndex];
+  const fontId = Number(baseStyle.getAttribute("fontId")) || 0;
+  const font = stylesDoc.getElementsByTagNameNS(EXCEL_SHEET_NAMESPACE, "fonts")[0].children[fontId];
+  const size = Number(font?.getElementsByTagNameNS(EXCEL_SHEET_NAMESPACE, "sz")[0]?.getAttribute("val")) || 11;
+  const fontPixels = size * 4 / 3;
+  const capacity = Math.max(1, width - 12);
+  const textWidth = (text) => [...text].reduce((sum, char) =>
+    sum + (/^[\x00-\x7f]$/.test(char) ? 0.75 : 1.1) * fontPixels, 0);
+  return {
+    fits: (text) => textWidth(text) <= capacity,
+    write(lines) {
+      setWorksheetCellText(context, cellRef, lines.join("\n"));
+      if (!lines.length) return;
+      const styleKey = `${styleIndex}:${horizontal}`;
+      if (!wrapStyles.has(styleKey)) {
+        const style = baseStyle.cloneNode(true);
+        let alignment = style.getElementsByTagNameNS(EXCEL_SHEET_NAMESPACE, "alignment")[0];
+        if (!alignment) {
+          alignment = stylesDoc.createElementNS(EXCEL_SHEET_NAMESPACE, "alignment");
+          style.insertBefore(alignment, style.firstChild);
+        }
+        alignment.setAttribute("horizontal", horizontal);
+        alignment.setAttribute("vertical", "center");
+        alignment.setAttribute("wrapText", "1");
+        alignment.removeAttribute("shrinkToFit");
+        style.setAttribute("applyAlignment", "1");
+        wrapStyles.set(styleKey, xfs.children.length);
+        xfs.append(style);
+        xfs.setAttribute("count", String(xfs.children.length));
+      }
+      setWorksheetCellStyle(context, cellRef, wrapStyles.get(styleKey));
+      const lineCount = lines.reduce((sum, line) => sum + Math.max(1, Math.ceil(textWidth(line) / capacity)), 0);
+      const row = rowsMap.get(rowNumber);
+      row.setAttribute("ht", String(Math.min(409, Math.max(Number(row.getAttribute("ht")), lineCount * (size + 5) + 5))));
+      row.setAttribute("customHeight", "1");
+    }
+  };
+}
+
+function writeExcelRecordNotes(context, stylesDoc, wrapStyles, record) {
+  const conflicts = record.conflicts;
+  const details = [];
+  if (conflicts && (Object.keys(conflicts.checks).length || Object.keys(conflicts.stamps).length)) {
+    details.push("「競」は複数の点検値・押印が競合しています。");
+  }
+  if (conflicts?.holidays.length) {
+    details.push(`休日設定と点検が競合した日 ${conflicts.holidays.join("日、")}日`);
+  }
+  const notes = Object.entries(record.maintenanceRecordsByDay).sort(([a], [b]) => Number(a) - Number(b));
+  if (notes.length) details.push("整備記録");
+  if (details.length) excelTextLayout(context, stylesDoc, EXCEL_FOOTNOTE_CELL, wrapStyles, "left").write(details);
+  else setWorksheetCellText(context, EXCEL_FOOTNOTE_CELL, "");
+
+  const mergeCells = context.worksheetDoc.getElementsByTagNameNS(EXCEL_SHEET_NAMESPACE, "mergeCells")[0];
+  let row = 33;
+  for (const [day, note] of notes) {
+    const lines = note.split(/\r?\n/);
+    lines[0] = `${day}日 ${lines[0]}`;
+    // Existing template rows below the legend have no content merges.
+    for (const line of lines) {
+      const ref = `A${row}`;
+      const merge = context.worksheetDoc.createElementNS(EXCEL_SHEET_NAMESPACE, "mergeCell");
+      merge.setAttribute("ref", `${ref}:AU${row}`);
+      mergeCells.append(merge);
+      setWorksheetCellStyle(context, ref, context.cellMap.get(EXCEL_FOOTNOTE_CELL).getAttribute("s"));
+      excelTextLayout(context, stylesDoc, ref, wrapStyles, "left").write([line]);
+      row += 1;
+    }
+  }
+  if (notes.length) syncWorksheetMergeCount(mergeCells);
+}
+
+
+function populateExcelWorksheet(worksheetDoc, stylesDoc, wrapStyles, { year, month, recordState, driverNames }, vehicle) {
   const daysInMonth = getDaysInMonth(year, month);
-  const driverIdentity = getDriverIdentity();
+  const { checks, conflicts } = recordState;
   const worksheetContext = buildWorksheetContext(worksheetDoc);
 
   setWorksheetCellText(worksheetContext, "A4", `令和${getReiwaYear(year)}年${month}月`);
+  setWorksheetCellText(worksheetContext, "J4", vehicle);
+  const namesLayout = excelTextLayout(worksheetContext, stylesDoc, "Z4", wrapStyles);
+  namesLayout.write(layoutDriverNames(driverNames, namesLayout.fits));
 
-  if (isTemplateLayout) {
-    setWorksheetCellText(worksheetContext, "J4", vehicleEl.value.trim());
-    setWorksheetCellText(worksheetContext, "Z4", driverIdentity.displayValue);
-  } else {
-    setWorksheetCellText(worksheetContext, "J4", vehicleEl.value.trim());
-    setWorksheetCellText(worksheetContext, "Z4", driverIdentity.displayValue);
-  }
-
-  setWorksheetCellText(worksheetContext, "AP3", "");
-  setWorksheetCellText(worksheetContext, "AS3", "");
-  setWorksheetCellText(worksheetContext, EXCEL_FOOTNOTE_CELL, "");
+  setWorksheetCellText(worksheetContext, "AP3", conflicts?.stamps.operationManager ? CONFLICT_MARK : "");
+  setWorksheetCellText(worksheetContext, "AS3", conflicts?.stamps.maintenanceManager ? CONFLICT_MARK : "");
+  writeExcelRecordNotes(worksheetContext, stylesDoc, wrapStyles, recordState);
 
   for (let day = 1; day <= EXCEL_DAY_COLUMNS.length; day += 1) {
     const columnLabel = EXCEL_DAY_COLUMNS[day - 1];
@@ -3158,7 +3279,7 @@ function populateExcelWorksheet(worksheetDoc, options = {}) {
       : "";
     setWorksheetCellText(worksheetContext, `${columnLabel}${EXCEL_DAY_LABEL_ROW}`, dayLabel);
     setWorksheetCellText(worksheetContext, `${columnLabel}${EXCEL_WEEKDAY_LABEL_ROW}`, weekday);
-    setWorksheetCellText(worksheetContext, `${columnLabel}${EXCEL_BOTTOM_STAMP_ROW}`, "");
+    setWorksheetCellText(worksheetContext, `${columnLabel}${EXCEL_BOTTOM_STAMP_ROW}`, conflicts?.stamps[day] ? CONFLICT_MARK : "");
 
     for (let itemIndex = 0; itemIndex < CHECK_FIELD_ORDER.length; itemIndex += 1) {
       const rawValue = day <= daysInMonth
@@ -3168,17 +3289,6 @@ function populateExcelWorksheet(worksheetDoc, options = {}) {
       setWorksheetCellText(worksheetContext, `${columnLabel}${EXCEL_CHECK_START_ROW + itemIndex}`, displayValue);
     }
   }
-}
-
-function createEmptyExcelRecordState() {
-  return {
-    checks: {},
-    operationManager: "",
-    maintenanceManager: "",
-    maintenanceBottomByDay: {},
-    maintenanceRecordsByDay: {},
-    holidayDays: []
-  };
 }
 
 function sanitizeBottomStampsByDay(bottomStampsByDay = {}, year, month) {
@@ -3191,63 +3301,20 @@ function sanitizeBottomStampsByDay(bottomStampsByDay = {}, year, month) {
   );
 }
 
-function buildExcelRecordStateFromSource(source = {}, year, month) {
-  const daysInMonth = getDaysInMonth(year, month);
-  const checks = fromFirestoreChecksByDay(source.checksByDay || {}, daysInMonth);
-  const holidayDays = extractHolidayDays(source, checks, daysInMonth)
-    .filter((day) => day >= 1 && day <= daysInMonth);
-
-  return {
-    checks,
-    operationManager: source.operationManager || "",
-    maintenanceManager: source.maintenanceManager || "",
-    maintenanceBottomByDay: sanitizeBottomStampsByDay(source.maintenanceBottomByDay || {}, year, month),
-    maintenanceRecordsByDay: getMaintenanceRecordsByDayFromSource(source),
-    holidayDays
-  };
-}
-
-function buildCurrentExcelRecordState(year, month) {
-  syncHolidayChecks();
-  return {
-    checks: { ...state.checks },
-    operationManager: state.operationManager || "",
-    maintenanceManager: state.maintenanceManager || "",
-    maintenanceBottomByDay: sanitizeBottomStampsByDay(state.maintenanceBottomByDay || {}, year, month),
-    maintenanceRecordsByDay: sanitizeMaintenanceRecordsByDay(state.maintenanceRecordsByDay),
-    holidayDays: mergeHolidayDays(state.holidayDays, state.checks)
-      .filter((day) => day >= 1 && day <= getDaysInMonth(year, month))
-  };
-}
-
-async function buildFiscalYearExcelRecords(vehicle, driver, selectedMonthKey) {
-  const { year, month } = getSelectedYearMonth();
-  const fiscalMonths = buildFiscalYearMonthEntries(year, month);
+function buildFiscalYearExcelRecords(driverIdentity) {
   syncCurrentMonthStateToAnnualMap();
-
-  const records = await Promise.all(fiscalMonths.map(async (entry) => {
-    const annualRecord = state.recordsByMonth[entry.monthKey];
-    if (annualRecord) {
-      return {
-        ...entry,
-        recordState: cloneRecordState(annualRecord, entry.monthKey)
-      };
-    }
-
-    const record = await findRecord(entry.monthKey, vehicle, driver);
+  return getCurrentFiscalEntries().map((entry) => {
+    const recordState = getRecordStateForMonth(entry.monthKey);
     return {
       ...entry,
-      recordState: record
-        ? {
-            ...buildExcelRecordStateFromSource(record.data, entry.year, entry.month),
-            loadedDocId: record.id
-          }
-        : createEmptyExcelRecordState()
+      recordState,
+      driverNames: isSummaryView()
+        ? recordState.driverNames
+        : (monthRecordHasContent(recordState) ? [driverIdentity.displayValue] : [])
     };
-  }));
-
-  return records;
+  });
 }
+
 
 function buildExcelRestorePayload(fiscalYearRecords, vehicle, driverIdentity) {
   return {
@@ -3278,14 +3345,15 @@ function buildExcelRestorePayload(fiscalYearRecords, vehicle, driverIdentity) {
 }
 
 async function downloadExcel(options = {}) {
+  if (state.view.csvOnly) return;
   const {
     fileName = buildExcelFileName(),
     statusLabel = "スプレッドシート"
   } = options;
   const vehicle = vehicleEl.value.trim();
   const driverIdentity = getDriverIdentity();
-  if (!vehicle || !driverIdentity.storageValue) {
-    setStatus(`${statusLabel}保存前に車番・運転者を選択してください`, true);
+  if (!vehicle) {
+    setStatus(`${statusLabel}保存前に車番を選択してください`, true);
     return;
   }
 
@@ -3295,7 +3363,6 @@ async function downloadExcel(options = {}) {
     return;
   }
 
-  syncHolidayChecks();
   setStatus(`${statusLabel}ファイルを作成しています...`);
 
   const [JSZip, templateBuffer] = await Promise.all([
@@ -3316,8 +3383,9 @@ async function downloadExcel(options = {}) {
   const targetSheet = annualSheetTargets.find((sheetTarget) => sheetTarget.monthKey === selectedMonthKey) || annualSheetTargets[0];
   const targetSheetIndex = annualSheetTargets.findIndex((sheetTarget) => sheetTarget.path === targetSheet?.path);
   const styleFillVariantMap = buildStyleFillVariantMap(stylesDoc);
+  const wrapStyles = new Map();
   const stampMediaStore = await createExcelStampMediaStore(workbook, contentTypesDoc);
-  const fiscalYearRecords = await buildFiscalYearExcelRecords(vehicle, driverIdentity.storageValue, selectedMonthKey);
+  const fiscalYearRecords = buildFiscalYearExcelRecords(driverIdentity);
 
   if (!targetSheet) {
     throw new Error("Excelテンプレート内の出力先シートが見つかりません");
@@ -3331,16 +3399,11 @@ async function downloadExcel(options = {}) {
     }
 
     const worksheetDoc = parseXmlDocument(await worksheetFile.async("string"));
-    const recordState = sheetRecord?.recordState || createEmptyExcelRecordState();
-    populateExcelWorksheet(worksheetDoc, {
-      year: sheetRecord?.year || getSelectedYearMonth().year,
-      month: sheetRecord?.month || getSelectedYearMonth().month,
-      checks: recordState.checks,
-      isTemplateLayout: false
-    });
+    const { recordState, year, month } = sheetRecord;
+    populateExcelWorksheet(worksheetDoc, stylesDoc, wrapStyles, sheetRecord, vehicle);
     applyHolidayStylesToWorksheetForRecord(worksheetDoc, styleFillVariantMap, {
-      year: sheetRecord?.year || getSelectedYearMonth().year,
-      month: sheetRecord?.month || getSelectedYearMonth().month,
+      year,
+      month,
       holidayDays: recordState.holidayDays
     });
     await applyStampImagesToWorksheet(
@@ -3350,7 +3413,7 @@ async function downloadExcel(options = {}) {
       getStampPlacementsForRecord(recordState),
       stampMediaStore
     );
-    setWorksheetSelected(worksheetDoc, sheetTarget.path === annualSheetTargets[0]?.path);
+    setWorksheetSelected(worksheetDoc, sheetTarget.path === targetSheet.path);
     workbook.file(sheetTarget.path, serializeXmlDocument(worksheetDoc));
   }
 
@@ -3359,7 +3422,7 @@ async function downloadExcel(options = {}) {
     workbookDoc,
     workbookRelsDoc,
     contentTypesDoc,
-    buildExcelRestorePayload(fiscalYearRecords, vehicle, driverIdentity)
+    isSummaryView() ? { schema: EXCEL_SUMMARY_SCHEMA } : buildExcelRestorePayload(fiscalYearRecords, vehicle, driverIdentity)
   );
 
   workbook.file("[Content_Types].xml", serializeXmlDocument(contentTypesDoc));
@@ -3368,7 +3431,7 @@ async function downloadExcel(options = {}) {
     workbook.file("xl/sharedStrings.xml", serializeXmlDocument(sharedStringsDoc));
   }
   workbook.file("xl/styles.xml", serializeXmlDocument(stylesDoc));
-  setWorkbookActiveSheet(workbookDoc, 0, 0);
+  setWorkbookActiveSheet(workbookDoc, targetSheetIndex, 0);
   workbook.file("xl/workbook.xml", serializeXmlDocument(workbookDoc));
   workbook.file("xl/_rels/workbook.xml.rels", serializeXmlDocument(workbookRelsDoc));
 
@@ -3495,6 +3558,9 @@ function sanitizeExcelRestoreMonth(rawMonth, expectedMonthKey) {
 }
 
 function validateExcelRestorePayload(payload) {
+  if (payload?.schema === EXCEL_SUMMARY_SCHEMA) {
+    throw new Error("全運転者の集約表は閲覧用です。運転者別のスプレッドシートを選択してください");
+  }
   if (!payload || payload.schema !== EXCEL_RESTORE_SCHEMA || payload.schemaVersion !== EXCEL_RESTORE_SCHEMA_VERSION) {
     throw new Error("復元データの形式が一致しません");
   }
@@ -3552,30 +3618,27 @@ function ensureFiscalYearOption(fiscalYearStart) {
   monthEl.append(optionEl);
 }
 
-function applyExcelRestorePayload(restoredData) {
+async function applyExcelRestorePayload(restoredData) {
   const fiscalEntries = getMonthEntriesForFiscalYearStart(restoredData.fiscalYearStart);
   const firstMonthKey = fiscalEntries[0].monthKey;
   const initialMonthKey = fiscalEntries.find((entry) => monthRecordHasContent(restoredData.recordsByMonth[entry.monthKey]))?.monthKey
     || firstMonthKey;
 
+  const drivers = await loadVehicleDrivers(restoredData.vehicle, restoredData.fiscalYearStart);
   ensureFiscalYearOption(restoredData.fiscalYearStart);
-  setMonthInputValue(firstMonthKey);
   rememberDriverStorageValue(restoredData.driverStorageValue);
   ensureSelectValue(vehicleEl, restoredData.vehicle, normalizeVehicleValue);
-  ensureSelectValue(driverEl, restoredData.driverDisplayValue, normalizeDriverDisplayName);
-
-  state.activeFiscalYearStart = restoredData.fiscalYearStart;
-  state.restoredFromSpreadsheet = true;
-  state.recordsByMonth = restoredData.recordsByMonth;
-  applyMonthRecordState(initialMonthKey, restoredData.recordsByMonth[initialMonthKey]);
-  syncHeaderInfo();
-  renderMonthTabs();
-  renderDays();
-  renderBody();
-  renderBottomStampRow();
-  setStamp("operationManager", state.operationManager);
-  setStamp("maintenanceManager", state.maintenanceManager);
-  syncToolbarWidth();
+  state.vehicleDrivers = drivers;
+  const selected = drivers.get(normalizeDriverLookupKey(restoredData.driverStorageValue));
+  const records = Object.fromEntries(Object.entries(restoredData.recordsByMonth).map(([month, record]) => [
+    month,
+    { ...record, loadedDocId: selected?.recordsByMonth[month]?.loadedDocId || null }
+  ]));
+  applyInspectionView({
+    year: String(restoredData.fiscalYearStart),
+    vehicle: restoredData.vehicle,
+    driver: selected?.name || restoredData.driverDisplayValue
+  }, initialMonthKey, records);
 }
 
 async function restoreExcel() {
@@ -3600,13 +3663,11 @@ async function restoreExcel() {
     return;
   }
 
-  applyExcelRestorePayload(restoredData);
+  await applyExcelRestorePayload(restoredData);
   setStatus("スプレッドシートから12か月分を復元しました。確認後に保存してください。");
 }
 
 function buildCsvRows() {
-  syncHolidayChecks();
-  syncMaintenanceRecordsByDay();
   const driverIdentity = getDriverIdentity();
 
   const rows = [
@@ -3659,6 +3720,7 @@ function buildCsvRows() {
 }
 
 function downloadCsv() {
+  if (isSummaryView() || state.view.csvOnly) return;
   const csvText = serializeCsv(buildCsvRows());
   const blob = new Blob(["\uFEFF", csvText], { type: "text/csv;charset=utf-8;" });
   const month = state.activeMonthKey || `${getSelectedFiscalYearStart()}年度`;
@@ -3791,7 +3853,6 @@ function applyImportedRecord(imported) {
   state.holidayDays = mergeHolidayDays(imported.holidayDays, state.checks).filter((day) => day >= 1 && day <= daysInMonth);
 
   syncHolidayChecks();
-  syncMaintenanceRecordsByDay();
   syncCurrentMonthStateToAnnualMap();
   syncHeaderInfo();
   renderMonthTabs();
@@ -3926,87 +3987,66 @@ async function deleteMonthRecord(docId) {
   await deleteDoc(doc(db, FIRESTORE_COLLECTION, docId));
 }
 
-async function listRecordsForVehicleAndDriver(vehicle, driver) {
+async function listRecordsForVehicle(vehicle) {
   await ensureAppAuth();
   const recordsRef = collection(db, FIRESTORE_COLLECTION);
-  const rawVehicle = normalizeOptionValue(vehicle);
   const normalizedVehicle = normalizeVehicleValue(vehicle);
-  const queries = [
-    query(recordsRef, where("vehicleNormalized", "==", normalizedVehicle)),
-    query(recordsRef, where("vehicle", "==", normalizedVehicle), limit(200)),
-    query(recordsRef, where("vehicle", "==", rawVehicle), limit(200))
+  const lookups = [
+    ["vehicleNormalized", "==", normalizedVehicle],
+    ["vehicle", "==", normalizedVehicle],
+    ["vehicleRaw", "==", normalizedVehicle],
+    ["vehicleDisplay", "==", normalizedVehicle],
+    ["vehicleAliases", "array-contains", normalizedVehicle]
   ];
-  const snapshots = await Promise.all(queries.map((currentQuery) => getDocs(currentQuery)));
-  const targetDriverKey = normalizeDriverLookupKey(driver);
-  const seenDocIds = new Set();
-  const records = [];
-
-  snapshots.forEach((snapshot) => {
-    snapshot.docs.forEach((recordDoc) => {
-      if (seenDocIds.has(recordDoc.id)) {
-        return;
-      }
-      seenDocIds.add(recordDoc.id);
-      const recordData = recordDoc.data();
-      const candidateValues = [
-        recordData.driver,
-        recordData.driverRaw,
-        recordData.driverDisplay,
-        ...(Array.isArray(recordData.driverAliases) ? recordData.driverAliases : [])
-      ];
-      const matchesDriver = candidateValues.some((candidate) => normalizeDriverLookupKey(candidate || "") === targetDriverKey);
-      if (!matchesVehicleRecord(recordData, normalizedVehicle) || !matchesDriver) {
-        return;
-      }
-      records.push({
-        id: recordDoc.id,
-        data: recordData
-      });
-    });
-  });
-
-  return records;
+  const snapshots = await Promise.all(lookups.map(([field, operator, value]) =>
+    getDocs(query(recordsRef, where(field, operator, value)))
+  ));
+  const records = new Map();
+  for (const snapshot of snapshots) {
+    for (const record of snapshot.docs) {
+      if (records.has(record.id)) continue;
+      const data = record.data();
+      if (matchesVehicleRecord(data, normalizedVehicle)) records.set(record.id, { id: record.id, data });
+    }
+  }
+  return records.values();
 }
 
-async function loadFiscalYearRecordStates(vehicle, driver, monthKey) {
-  const { year, month } = parseYearMonthKey(monthKey);
-  const fiscalEntries = buildFiscalYearMonthEntries(year, month);
-  const fiscalMonthKeys = new Set(fiscalEntries.map((entry) => entry.monthKey));
-  const records = await listRecordsForVehicleAndDriver(vehicle, driver);
-  const latestByMonth = {};
-  const matchedRecordsByMonth = {};
+async function loadVehicleDrivers(vehicle, year) {
+  const drivers = new Map();
+  if (!vehicle) return drivers;
+  const fiscalMonthKeys = new Set(getMonthEntriesForFiscalYearStart(year).map(({ monthKey }) => monthKey));
 
-  records.forEach((record) => {
-    const recordMonth = String(record.data.month || "");
-    if (!fiscalMonthKeys.has(recordMonth)) {
-      return;
+  for (const record of await listRecordsForVehicle(vehicle)) {
+    const month = record.data.month;
+    if (!fiscalMonthKeys.has(month)) continue;
+    const { driver, driverRaw, driverDisplay, driverNormalized } = record.data;
+    const name = extractDriverDisplayName(driverDisplay || driver || driverRaw || driverNormalized);
+    const key = normalizeDriverLookupKey(name) || `unknown:${record.id}`;
+    if (!drivers.has(key)) drivers.set(key, { name, latest: new Map(), recordsByMonth: {}, sourceByMonth: {} });
+    const entry = drivers.get(key);
+    if (!entry.latest.has(month) || shouldReplaceLoadedRecord(entry.latest.get(month), record)) {
+      entry.latest.set(month, record);
     }
-    if (!matchedRecordsByMonth[recordMonth]) {
-      matchedRecordsByMonth[recordMonth] = [];
-    }
-    matchedRecordsByMonth[recordMonth].push(record);
-    if (!latestByMonth[recordMonth] || shouldReplaceLoadedRecord(latestByMonth[recordMonth], record)) {
-      latestByMonth[recordMonth] = record;
-    }
-  });
+    // The roster and legacy documents can store the same name with or without a space.
+    const rosterName = state.driverOptions.find((value) => normalizeDriverLookupKey(value) === key);
+    if (rosterName && !/\s/.test(entry.name)) entry.name = rosterName;
+    if (/\s/.test(name) && !/\s/.test(entry.name)) entry.name = name;
+  }
 
-  Object.entries(matchedRecordsByMonth).forEach(([recordMonth, monthRecords]) => {
-    if (monthRecords.length <= 1) {
-      return;
+  for (const [key, entry] of drivers) {
+    for (const [month, source] of entry.latest) {
+      const record = buildFirestoreRecordState(month, source);
+      // Keep empty documents for existing individual save/restore semantics.
+      entry.recordsByMonth[month] = record;
+      entry.sourceByMonth[month] = source.data;
     }
-    console.warn("Duplicate monthly inspection records detected:", {
-      month: recordMonth,
-      vehicle,
-      driver,
-      docIds: monthRecords.map((record) => record.id),
-      updatedAt: monthRecords.map((record) => toEpochMillis(record.data?.updatedAt))
-    });
-  });
-
-  return Object.fromEntries(
-    fiscalEntries.map((entry) => [entry.monthKey, buildFirestoreRecordState(entry.monthKey, latestByMonth[entry.monthKey])])
-  );
+    delete entry.latest;
+    if (!Object.values(entry.recordsByMonth).some(monthRecordHasContent)) drivers.delete(key);
+  }
+  return drivers;
 }
+
 
 async function findRecord(month, vehicle, driver) {
   await ensureAppAuth();
@@ -4061,27 +4101,144 @@ async function findRecord(month, vehicle, driver) {
   };
 }
 
-async function loadRecord() {
-  const month = state.activeMonthKey || formatMonthKey(getSelectedFiscalYearStart(), 4);
-  const vehicle = normalizeVehicleValue(vehicleEl.value);
-  const driver = getDriverIdentity().storageValue;
-  if (!vehicle || !driver) {
-    setStatus("読込前に車番・運転者を入力してください", true);
-    return;
-  }
-
-  const loadedRecordsByMonth = await loadFiscalYearRecordStates(vehicle, driver, month);
-  state.restoredFromSpreadsheet = false;
-  state.recordsByMonth = loadedRecordsByMonth;
-  const hasAnyLoadedMonth = Object.values(loadedRecordsByMonth).some((recordState) => monthRecordHasContent(recordState));
-  const initialMonth = monthRecordHasContent(loadedRecordsByMonth[month])
-    ? month
-    : (Object.keys(loadedRecordsByMonth).find((monthKey) => monthRecordHasContent(loadedRecordsByMonth[monthKey])) || month);
-
-  rememberDriverStorageValue(driver);
-  switchActiveMonth(initialMonth, { preserveCurrent: false });
-  setStatus(hasAnyLoadedMonth ? "年度読込完了" : "年度内に一致データがないため新規入力モードです。");
+function isSummaryView() {
+  return !state.view.driver;
 }
+
+function canEditInspection() {
+  return !state.busy && !isSummaryView() && !state.view.csvOnly && Boolean(state.view.vehicle);
+}
+
+function newDriverOptions() {
+  const activeKey = state.view.csvOnly ? "" : normalizeDriverLookupKey(state.view.driver);
+  return state.driverOptions.filter((name) => {
+    const key = normalizeDriverLookupKey(name);
+    return key !== activeKey && !state.vehicleDrivers.has(key);
+  });
+}
+
+function updateInspectionControls() {
+  const locked = state.busy || Boolean(maintenanceNoteDialogResolve);
+  const hasVehicle = Boolean(state.view.vehicle);
+  monthEl.disabled = locked;
+  vehicleEl.disabled = locked || state.referenceLoading;
+  driverEl.disabled = locked || !hasVehicle;
+  loadBtnEl.disabled = locked || !hasVehicle;
+  saveBtnEl.disabled = locked || !canEditInspection();
+  newDriverBtnEl.disabled = locked || !hasVehicle || !newDriverOptions().length;
+  exportExcelBtnEl.disabled = locked || !hasVehicle || Boolean(state.view.csvOnly);
+  restoreExcelBtnEl.disabled = locked;
+  inspectionTableEl.classList.toggle("is-readonly", !canEditInspection() || locked);
+}
+
+function csvDriversForScope(view = state.view) {
+  const months = getMonthEntriesForFiscalYearStart(Number(view.year)).map(({ monthKey }) => monthKey);
+  return operationDriversForMonths(operationCsvResult, months, view.vehicle);
+}
+
+function savedDriverForName(drivers, name) {
+  const entry = drivers.get(normalizeDriverLookupKey(name));
+  return entry && operationIdentityKey(entry.name) === operationIdentityKey(name) ? entry : undefined;
+}
+
+function syncInspectionSelectors() {
+  monthEl.value = state.view.year;
+  vehicleEl.value = state.view.vehicle;
+  const names = csvDriversForScope();
+  for (const { name } of state.vehicleDrivers.values()) {
+    if (name) names.set(operationIdentityKey(name), name);
+  }
+  if (state.view.driver) names.set(operationIdentityKey(state.view.driver), state.view.driver);
+  setSelectOptions(driverEl, sortDriverOptions([...names.values()]), "全運転者", state.view.driver, normalizeWhitespace);
+  for (const option of driverEl.options) {
+    if (!option.value || savedDriverForName(state.vehicleDrivers, option.value)) continue;
+    if (option.value === state.view.driver && !state.view.csvOnly) continue;
+    option.textContent = `${option.value}（運行CSV）`;
+  }
+}
+
+function contributorsForMonth(monthKey) {
+  const contributors = [];
+  for (const entry of state.vehicleDrivers.values()) {
+    const record = entry.recordsByMonth[monthKey];
+    if (record && monthRecordHasContent(record)) contributors.push({ name: entry.name || "運転者不明", record });
+  }
+  return contributors;
+}
+
+function applyInspectionView(next, monthKey, records = null) {
+  state.view = next;
+  syncInspectionSelectors();
+  const selected = next.csvOnly ? undefined : savedDriverForName(state.vehicleDrivers, next.driver);
+  state.recordsByMonth = records || (next.driver
+    ? { ...selected?.recordsByMonth }
+    : Object.fromEntries(getCurrentFiscalEntries().map(({ monthKey: key }) => [
+        key, summarizeVehicleMonth(key, contributorsForMonth(key))
+      ])));
+  state.savedMonths = { ...state.recordsByMonth };
+  state.restoredFromSpreadsheet = Boolean(records);
+  operationManagerClickCount = 0;
+  maintenanceManagerClickCount = 0;
+  switchActiveMonth(monthKey, { preserveCurrent: false });
+}
+
+function inspectionSignature(record) {
+  const fields = ["checks", "maintenanceBottomByDay", "maintenanceRecordsByDay"];
+  const maps = fields.map((key) => Object.entries(record[key] || {}).sort(([a], [b]) => a.localeCompare(b)));
+  // Older records can represent holidays as flags or as 休 cells.
+  maps[0] = maps[0].filter(([, value]) => value !== HOLIDAY_MARK);
+  return JSON.stringify([maps, record.operationManager || "", record.maintenanceManager || "", [...(record.holidayDays || [])].sort()]);
+}
+
+function hasUnsavedInspection() {
+  if (isSummaryView() || state.view.csvOnly) return false;
+  if (state.restoredFromSpreadsheet) return true;
+  const active = snapshotCurrentMonthState();
+  const current = { ...state.recordsByMonth, [active.month]: active };
+  return Object.entries(current).some(([monthKey, record]) =>
+    inspectionSignature(record) !== inspectionSignature(state.savedMonths[monthKey] || {}));
+}
+
+async function confirmDiscardInspection() {
+  return !hasUnsavedInspection() || confirmInPage("未保存の点検記録があります。変更を破棄して表示を切り替えますか？");
+}
+
+async function runInspectionAction(action, errorLabel) {
+  if (state.busy || maintenanceNoteDialogResolve) return;
+  state.busy = true;
+  updateInspectionControls();
+  try {
+    await action();
+  } catch (error) {
+    setStatus(`${errorLabel}：${error.message}`, true);
+  } finally {
+    state.busy = false;
+    updateInspectionControls();
+  }
+}
+
+async function changeInspectionVehicle(next, monthKey) {
+  if (!await confirmDiscardInspection()) return;
+  setStatus(next.vehicle ? "車両の年度記録を読み込んでいます…" : "");
+  const drivers = await loadVehicleDrivers(next.vehicle, Number(next.year));
+  const selected = savedDriverForName(drivers, next.driver);
+  const csvName = csvDriversForScope(next).get(operationIdentityKey(next.driver));
+  next.driver = selected?.name || csvName || "";
+  next.csvOnly = !selected && Boolean(csvName);
+  state.vehicleDrivers = drivers;
+  applyInspectionView(next, monthKey);
+  setStatus(next.vehicle ? (drivers.size ? "年度読込完了" : "この車両・年度の点検記録はありません。") : "車番を選択してください。");
+}
+
+async function changeInspectionDriver(driver, startEntry = false) {
+  if (driver === state.view.driver && !(startEntry && state.view.csvOnly)) return;
+  if (!await confirmDiscardInspection()) return;
+  const csvOnly = Boolean(driver && !startEntry && !savedDriverForName(state.vehicleDrivers, driver));
+  if (csvOnly && !csvDriversForScope().has(operationIdentityKey(driver))) return;
+  applyInspectionView({ ...state.view, driver, csvOnly }, state.activeMonthKey);
+  setStatus("");
+}
+
 
 async function saveMonthRecord(monthKey, vehicle, driverIdentity, recordState) {
   const driver = driverIdentity.storageValue;
@@ -4112,16 +4269,28 @@ async function saveMonthRecord(monthKey, vehicle, driverIdentity, recordState) {
     updatedAt: serverTimestamp()
   };
 
+  const selected = state.vehicleDrivers.get(driverIdentity.normalizedKey);
   const existingRecord = monthState.loadedDocId
-    ? { id: monthState.loadedDocId }
+    ? { id: monthState.loadedDocId, data: selected?.sourceByMonth[monthKey] }
     : await findRecord(monthKey, normalizedVehicle, driver);
+  for (const field of ["driver", "driverRaw", "driverDisplay", "driverAliases", "driverNormalized"]) {
+    if (existingRecord?.data?.[field]) basePayload[field] = existingRecord.data[field];
+  }
+  if (existingRecord?.data && !state.restoredFromSpreadsheet) {
+    const originalNotes = getMaintenanceRecordsByDayFromSource(existingRecord.data);
+    if (JSON.stringify(originalNotes) === JSON.stringify(basePayload.maintenanceRecordsByDay)) {
+      delete basePayload.maintenanceRecordsByDay;
+      delete basePayload.maintenanceNotesByDay;
+    }
+  }
   const targetDocId = existingRecord?.id || rawDocId;
   await ensureAppAuth();
-  await setDoc(doc(db, FIRESTORE_COLLECTION, targetDocId), basePayload);
-  return targetDocId;
+  await setDoc(doc(db, FIRESTORE_COLLECTION, targetDocId), basePayload, { mergeFields: Object.keys(basePayload) });
+  return { id: targetDocId, data: { ...existingRecord?.data, ...basePayload } };
 }
 
 async function saveRecord() {
+  if (isSummaryView() || state.view.csvOnly) return;
   syncCurrentMonthStateToAnnualMap();
   const fiscalEntries = getCurrentFiscalEntries();
   const vehicle = normalizeVehicleValue(vehicleEl.value);
@@ -4157,29 +4326,48 @@ async function saveRecord() {
 
   let savedCount = 0;
   let deletedCount = 0;
+  const key = driverIdentity.normalizedKey;
+  const driverEntry = state.vehicleDrivers.get(key) || { name: driverIdentity.displayValue, recordsByMonth: {}, sourceByMonth: {} };
   for (const entry of fiscalEntries) {
     const monthState = state.recordsByMonth[entry.monthKey] || createEmptyMonthRecordState(entry.monthKey);
+    if (!state.restoredFromSpreadsheet && inspectionSignature(monthState) === inspectionSignature(state.savedMonths[entry.monthKey] || {})) {
+      continue;
+    }
     if (!monthRecordHasContent(monthState)) {
       const existingRecord = monthState.loadedDocId
         ? { id: monthState.loadedDocId }
         : (state.restoredFromSpreadsheet ? await findRecord(entry.monthKey, vehicle, driver) : null);
       if (existingRecord?.id) {
         await deleteMonthRecord(existingRecord.id);
-        state.recordsByMonth[entry.monthKey] = createEmptyMonthRecordState(entry.monthKey);
         deletedCount += 1;
       }
+      delete driverEntry.recordsByMonth[entry.monthKey];
+      delete driverEntry.sourceByMonth[entry.monthKey];
+      state.recordsByMonth[entry.monthKey] = createEmptyMonthRecordState(entry.monthKey);
+      state.savedMonths[entry.monthKey] = state.recordsByMonth[entry.monthKey];
+      if (entry.monthKey === state.activeMonthKey) state.loadedDocId = null;
       continue;
     }
-    const savedDocId = await saveMonthRecord(entry.monthKey, vehicle, driverIdentity, monthState);
-    state.recordsByMonth[entry.monthKey] = {
+    const saved = await saveMonthRecord(entry.monthKey, vehicle, driverIdentity, monthState);
+    const savedState = {
       ...cloneRecordState(monthState, entry.monthKey),
-      loadedDocId: savedDocId
+      loadedDocId: saved.id
     };
+    state.recordsByMonth[entry.monthKey] = savedState;
+    state.savedMonths[entry.monthKey] = savedState;
+    driverEntry.recordsByMonth[entry.monthKey] = savedState;
+    driverEntry.sourceByMonth[entry.monthKey] = saved.data;
+    state.vehicleDrivers.set(key, driverEntry);
+    if (entry.monthKey === state.activeMonthKey) state.loadedDocId = saved.id;
     savedCount += 1;
   }
 
   state.restoredFromSpreadsheet = false;
-  applyMonthRecordState(state.activeMonthKey, getRecordStateForMonth(state.activeMonthKey));
+  if (!Object.values(driverEntry.recordsByMonth).some(monthRecordHasContent)) {
+    state.vehicleDrivers.delete(key);
+    if (deletedCount) applyInspectionView({ ...state.view, driver: "" }, state.activeMonthKey);
+  }
+  syncInspectionSelectors();
   setStatus(
     savedCount || deletedCount
       ? `年度保存完了 (保存 ${savedCount}か月 / 削除 ${deletedCount}か月)`
@@ -4187,44 +4375,44 @@ async function saveRecord() {
   );
 }
 
-monthEl.addEventListener("change", () => {
-  if (state.suppressMonthInputSync) {
-    return;
-  }
+monthEl.addEventListener("change", requestInspectionScope);
+vehicleEl.addEventListener("change", requestInspectionScope);
 
-  const nextMonthKey = formatMonthKey(getSelectedFiscalYearStart(), 4);
-  resetAnnualRecordState(nextMonthKey);
-  syncHeaderInfo();
-  renderMonthTabs();
-  renderDays();
-  renderBody();
-  renderBottomStampRow();
-  setStamp("operationManager", "");
-  setStamp("maintenanceManager", "");
-  syncToolbarWidth();
-  setStatus("対象年度を切り替えました。必要に応じて読込してください。");
-});
-vehicleEl.addEventListener("change", () => {
-  resetAnnualRecordState(formatMonthKey(getSelectedFiscalYearStart(), 4));
-  syncHeaderInfo();
-  renderMonthTabs();
-  renderDays();
-  renderBody();
-  renderBottomStampRow();
-  setStamp("operationManager", "");
-  setStamp("maintenanceManager", "");
-});
+function requestInspectionScope() {
+  const next = { ...state.view, year: monthEl.value, vehicle: vehicleEl.value };
+  syncInspectionSelectors();
+  if (next.year === state.view.year && next.vehicle === state.view.vehicle) return;
+  const monthKey = formatMonthKey(Number(next.year), 4);
+  void runInspectionAction(() => changeInspectionVehicle(next, monthKey), "読込失敗");
+}
+
 driverEl.addEventListener("change", () => {
-  resetAnnualRecordState(formatMonthKey(getSelectedFiscalYearStart(), 4));
-  syncHeaderInfo();
-  renderMonthTabs();
-  renderDays();
-  renderBody();
-  renderBottomStampRow();
-  setStamp("operationManager", "");
-  setStamp("maintenanceManager", "");
+  const driver = driverEl.value;
+  driverEl.value = state.view.driver;
+  void runInspectionAction(() => changeInspectionDriver(driver), "運転者の切替に失敗しました");
+});
+
+newDriverBtnEl.addEventListener("click", () => {
+  setSelectOptions(newDriverSelectEl, newDriverOptions(), "運転者を選択");
+  newDriverDialogEl.returnValue = "";
+  newDriverDialogEl.showModal();
+});
+
+newDriverDialogEl.addEventListener("close", () => {
+  const driver = newDriverSelectEl.value;
+  if (newDriverDialogEl.returnValue === "open" && driver) {
+    void runInspectionAction(() => changeInspectionDriver(driver, true), "新規入力を開けませんでした");
+  }
+});
+
+window.addEventListener("beforeunload", (event) => {
+  if (hasUnsavedInspection()) {
+    event.preventDefault();
+    event.returnValue = true;
+  }
 });
 window.addEventListener("resize", syncToolbarWidth);
+
 
 operationCsvImportEl.disabled = false;
 operationCsvImportEl.addEventListener("click", () => operationCsvFilesEl.click());
@@ -4238,31 +4426,27 @@ window.addEventListener("pagehide", (event) => {
   if (event.persisted) clearOperationCsv();
 });
 
-document.getElementById("loadBtn").addEventListener("click", () => {
-  loadRecord().catch((err) => setStatus(`読込失敗: ${err.message}`, true));
+loadBtnEl.addEventListener("click", () => {
+  void runInspectionAction(() => changeInspectionVehicle({ ...state.view }, state.activeMonthKey), "読込失敗");
 });
 
 helpBtnEl.addEventListener("click", () => {
   showHelp();
 });
 
-document.getElementById("saveBtn").addEventListener("click", () => {
-  saveRecord().catch((err) => setStatus(`保存失敗: ${err.message}`, true));
+saveBtnEl.addEventListener("click", () => {
+  void runInspectionAction(saveRecord, "保存失敗");
 });
 
 document.getElementById("operationManagerSlot").addEventListener("click", handleOperationManagerClick);
 document.getElementById("maintenanceManagerSlot").addEventListener("click", handleMaintenanceManagerClick);
 
 exportExcelBtnEl.addEventListener("click", () => {
-  downloadExcel().catch((error) => {
-    setStatus(`スプレッドシート保存失敗: ${error.message}`, true);
-  });
+  void runInspectionAction(downloadExcel, "スプレッドシート保存失敗");
 });
 
 restoreExcelBtnEl.addEventListener("click", () => {
-  restoreExcel().catch((error) => {
-    setStatus(`スプレッドシート復元失敗: ${error.message}`, true);
-  });
+  void runInspectionAction(restoreExcel, "スプレッドシート復元失敗");
 });
 
 maintenanceNoteSaveBtnEl.addEventListener("click", () => {
@@ -4292,11 +4476,5 @@ maintenanceNoteInputEl.addEventListener("keydown", (event) => {
   }
 });
 
-resetAnnualRecordState(formatMonthKey(getSelectedFiscalYearStart(), 4));
-syncHeaderInfo();
-renderMonthTabs();
-renderDays();
-renderBody();
-renderBottomStampRow();
-syncToolbarWidth();
+applyInspectionView(state.view, state.activeMonthKey);
 loadReferenceOptions().catch((err) => setStatus(`候補一覧の取得に失敗しました: ${err.message}`, true));
