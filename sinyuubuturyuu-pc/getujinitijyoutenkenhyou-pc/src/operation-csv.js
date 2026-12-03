@@ -89,7 +89,8 @@ export async function importOperationCsvFiles(files) {
     if (!vehicles.has(vehicle)) vehicles.set(vehicle, new Map());
     const drivers = vehicles.get(vehicle);
     const key = operationIdentityKey(driverName);
-    if (!drivers.has(key)) drivers.set(key, driverName);
+    if (!drivers.has(key)) drivers.set(key, { name: driverName, days: new Set() });
+    drivers.get(key).days.add(day);
   }
   return { fileNames: files.map((file) => file.name), months, driversByMonth, issues };
 }
@@ -100,7 +101,7 @@ export function operationDriversForMonths(result, monthKeys, vehicle) {
   for (const month of monthKeys) {
     const drivers = result?.driversByMonth.get(month)?.get(vehicleKey);
     if (!drivers) continue;
-    for (const [key, name] of drivers) {
+    for (const [key, { name }] of drivers) {
       if (!names.has(key)) names.set(key, name);
     }
   }

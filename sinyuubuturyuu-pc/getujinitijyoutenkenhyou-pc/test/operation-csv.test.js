@@ -39,7 +39,9 @@ test("lists named CSV drivers for the selected vehicle and fiscal months", async
     ].join("\n"))
   ]);
   assert.deepEqual(result.months.get("2026-12").get(plate), new Set([10, 11]));
-  assert.deepEqual(result.driversByMonth.get("2026-12").get(plate), new Map([["山田花子", "山田 花子"]]));
+  assert.deepEqual(result.driversByMonth.get("2026-12").get(plate), new Map([
+    ["山田花子", { name: "山田 花子", days: new Set([10]) }]
+  ]));
   assert.deepEqual(operationDriversForMonths(result, ["2026-12", "2027-01"], plate), new Map([
     ["山田花子", "山田 花子"], ["田中太郎", "田中 太郎"]
   ]));
