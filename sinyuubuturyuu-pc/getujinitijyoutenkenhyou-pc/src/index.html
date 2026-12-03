@@ -39,21 +39,38 @@
       </label>
       <label>運転者
         <select id="driver" disabled>
-          <option value="">候補を読込中...</option>
+          <option value="">全運転者</option>
         </select>
       </label>
+      <button id="newDriverBtn" type="button" disabled>新規入力</button>
       <button id="loadBtn" type="button">読込</button>
-      <button id="saveBtn" type="button">保存</button>
+      <button id="saveBtn" type="button" disabled>保存</button>
       <button id="exportExcelBtn" type="button">スプレッドシート保存</button>
       <button id="restoreExcelBtn" type="button">スプレッドシート復元</button>
       <button id="helpBtn" type="button">ヘルプ</button>
       <span id="status"></span>
     </div>
+    <section class="operation-csv" aria-label="運行CSV">
+      <div class="operation-csv-actions">
+        <button id="operationCsvImport" type="button" disabled>運行CSVを反映</button>
+        <button id="operationCsvClear" type="button" disabled>運行日の丸をクリア</button>
+        <input id="operationCsvFiles" type="file" accept=".csv,text/csv" multiple hidden />
+      </div>
+      <p id="operationCsvStatus" role="status" hidden></p>
+      <div id="operationCsvResult" hidden>
+        <p id="operationCsvSummary"></p>
+        <details id="operationCsvIssues" hidden>
+          <summary></summary>
+          <ul></ul>
+        </details>
+      </div>
+    </section>
   </header>
 
   <main class="sheet-wrap">
     <section class="sheet" aria-label="月次日常点検記録表">
       <div id="monthTabs" class="month-tabs" aria-label="年度の対象月タブ"></div>
+      <p id="summaryNotice" class="summary-notice" hidden></p>
       <table id="inspectionTable">
         <thead>
           <tr>
@@ -94,6 +111,16 @@
       </table>
     </section>
 </main>
+
+  <dialog id="newDriverDialog">
+    <form method="dialog">
+      <label>新規入力する運転者<select id="newDriverSelect" required></select></label>
+      <div class="new-driver-actions">
+        <button type="submit" value="cancel" formnovalidate>キャンセル</button>
+        <button type="submit" value="open">入力を開始</button>
+      </div>
+    </form>
+  </dialog>
 
   <div id="maintenanceNoteModal" class="maintenance-note-modal-backdrop" hidden>
     <section class="maintenance-note-modal" role="dialog" aria-modal="true" aria-labelledby="maintenanceNoteModalTitle">

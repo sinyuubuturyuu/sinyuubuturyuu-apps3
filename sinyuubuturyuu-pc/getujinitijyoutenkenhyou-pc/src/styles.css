@@ -63,7 +63,7 @@ body {
 
 .toolbar {
   display: grid;
-  grid-template-columns: 170px 260px 220px 90px 90px 96px 96px 90px minmax(180px, 1fr);
+  grid-template-columns: 145px 200px 175px 75px 75px 75px 96px 96px 70px minmax(160px, 1fr);
   gap: 8px;
   align-items: end;
   width: max-content;
@@ -88,6 +88,45 @@ button {
   cursor: pointer;
 }
 #status { font-size: 12px; align-self: center; justify-self: start; }
+button:disabled { opacity: 0.5; cursor: default; }
+.summary-notice { margin: 8px 12px; font-size: 13px; }
+#inspectionTable.is-readonly :is(.check-cell, .holiday-trigger, .stamp-slot, .bottom-day-cell, .maintenance-record-entry) {
+  cursor: default;
+}
+#inspectionTable .is-conflict { background: #fce8d1; color: #741f10; font-weight: 700; }
+.maintenance-record-entry { white-space: pre-wrap; }
+#newDriverDialog { border: 1px solid #a8b6c2; border-radius: 8px; min-width: 275px; }
+.new-driver-actions { display: flex; justify-content: end; gap: 8px; padding-top: 12px; }
+.new-driver-actions button { padding: 0 12px; }
+
+.operation-csv { margin-top: 8px; font-size: 13px; }
+.operation-csv-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.operation-csv button { padding: 0 12px; }
+.operation-csv button:disabled { opacity: 0.5; cursor: default; }
+.operation-csv p { margin: 6px 0; overflow-wrap: anywhere; }
+.operation-csv details ul { max-height: 8em; margin: 4px 0; overflow: auto; }
+
+@media screen {
+  .operation-day-marker {
+    position: absolute;
+    inset: 50% auto auto 50%;
+    width: 1.7em;
+    height: 1.7em;
+    transform: translate(-50%, -50%);
+    border: 2px solid #0d7088;
+    border-radius: 50%;
+    pointer-events: none;
+  }
+  #datesRow th[data-day] { position: relative; }
+}
+
+@media print {
+  .operation-csv,
+  .operation-day-marker,
+  .is-csv-driver-view #driver,
+  .is-csv-driver-view #driverText,
+  .is-csv-driver-view #summaryNotice { display: none !important; }
+}
 
 .stamp-actions {
   margin-top: 8px;
