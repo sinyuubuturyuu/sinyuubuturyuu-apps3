@@ -244,9 +244,8 @@ const operationCsvClearEl = document.getElementById("operationCsvClear");
 const operationCsvFilesEl = document.getElementById("operationCsvFiles");
 const operationCsvStatusEl = document.getElementById("operationCsvStatus");
 const operationCsvResultEl = document.getElementById("operationCsvResult");
-const operationCsvSelectionEl = document.getElementById("operationCsvSelection");
-const operationCsvMonthlyCountsEl = document.getElementById("operationCsvMonthlyCounts");
-const operationCsvFileNamesEl = document.getElementById("operationCsvFileNames");
+// Cached pages from the previous version put the CSV summary in three separate fields.
+const operationCsvSummaryEl = document.getElementById("operationCsvSummary") || document.getElementById("operationCsvSelection");
 const operationCsvIssuesEl = document.getElementById("operationCsvIssues");
 const maintenanceNoteModalEl = document.getElementById("maintenanceNoteModal");
 const maintenanceNoteModalDayEl = document.getElementById("maintenanceNoteModalDay");
@@ -1693,13 +1692,14 @@ function renderOperationCsv() {
     const { year, month: monthNumber } = parseYearMonthKey(month);
     monthlyCounts.push(`${year}年${monthNumber}月 ${days.size}日`);
   }
-  operationCsvSelectionEl.textContent = vehicle
+  const selection = vehicle
     ? `車番 ${vehicleEl.value}（${driverEl.value || "全運転者"}）`
     : "車番を選択してください";
-  operationCsvMonthlyCountsEl.textContent = vehicle
-    ? `運行日数 ${monthlyCounts.length ? monthlyCounts.join("、") : "該当なし"}`
-    : "";
-  operationCsvFileNamesEl.textContent = `取込ファイル ${result.fileNames.join("、")}`;
+  operationCsvSummaryEl.replaceChildren(selection);
+  if (vehicle) {
+    operationCsvSummaryEl.append(document.createElement("br"), `運行日数 ${monthlyCounts.join("、") || "該当なし"}`);
+  }
+  operationCsvSummaryEl.append(document.createElement("br"), `取込ファイル ${result.fileNames.join("、")}`);
 
   for (const cell of datesRowEl.querySelectorAll("th[data-day]")) {
     const day = Number(cell.dataset.day);
@@ -1732,6 +1732,7 @@ function setOperationCsvResult(result) {
   }));
   operationCsvResultEl.open = false;
   operationCsvResultEl.hidden = !result;
+  if (!result) operationCsvSummaryEl.textContent = "";
   if (state.view.csvOnly && !csvDriversForScope().has(operationIdentityKey(state.view.driver))) {
     applyInspectionView({ ...state.view, driver: "", csvOnly: false }, state.activeMonthKey);
   } else {
