@@ -63,7 +63,7 @@ body {
 
 .toolbar {
   display: grid;
-  grid-template-columns: 145px 200px 175px 75px 75px 75px 128px 96px 96px 70px minmax(160px, 1fr);
+  grid-template-columns: 145px 200px 175px 128px 75px 75px 128px 150px 75px 70px minmax(160px, 1fr);
   gap: 8px;
   align-items: end;
   width: max-content;

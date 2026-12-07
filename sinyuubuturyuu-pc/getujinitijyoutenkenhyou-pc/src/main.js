@@ -1834,7 +1834,6 @@ function showHelp() {
     "日付列の一番上の点検セルを2秒以内に5回押すと、その日の空欄にレ点を入れます。もう一度5回押すと、一括入力したレ点を取り消します。",
     "丸は日報車両明細CSVの運行日に表示します。個別表示では、選んだ運転者の点検入力またはCSVの運行記録がある日に表示します。"
   ].join("\n");
-  setStatus(message);
   void alertInPage(message);
 }
 
@@ -1990,7 +1989,7 @@ function setStatus(message, isError = false) {
   statusEl.style.color = isError ? "#b00020" : "#1e2a35";
 }
 
-function confirmInPage(message) {
+function confirmInPage(message, { titleText = "確認", confirmText = "OK" } = {}) {
   if (typeof HTMLDialogElement !== "function") {
     setStatus(message, true);
     return Promise.resolve(false);
@@ -1998,7 +1997,7 @@ function confirmInPage(message) {
 
   return new Promise((resolve) => {
     const dialog = document.createElement("dialog");
-    dialog.setAttribute("aria-label", "確認");
+    dialog.setAttribute("aria-label", titleText);
     dialog.style.maxWidth = "min(520px, calc(100vw - 32px))";
     dialog.style.border = "1px solid #d0d7de";
     dialog.style.borderRadius = "8px";
@@ -2009,7 +2008,7 @@ function confirmInPage(message) {
     panel.style.padding = "20px";
 
     const title = document.createElement("h2");
-    title.textContent = "確認";
+    title.textContent = titleText;
     title.style.margin = "0 0 12px";
     title.style.fontSize = "18px";
 
@@ -2030,7 +2029,7 @@ function confirmInPage(message) {
 
     const okButton = document.createElement("button");
     okButton.type = "button";
-    okButton.textContent = "OK";
+    okButton.textContent = confirmText;
     okButton.style.fontWeight = "700";
 
     actions.append(cancelButton, okButton);
@@ -3859,6 +3858,13 @@ async function applyExcelRestorePayload(restoredData) {
 }
 
 async function restoreExcel() {
+  const chooseFile = await confirmInPage(
+    "「スプレッドシート出力」または「Excelファイル出力」で保存した、運転者別の .xlsx ファイルから、年度12か月分の点検データを復元できます。\n\n"
+    + "復元した内容は、画面で確認してから「保存」を押すと反映されます。",
+    { titleText: "点検表を復元", confirmText: "ファイルを選ぶ" }
+  );
+  if (!chooseFile) return;
+
   const file = await selectExcelRestoreFile();
   if (!file) {
     setStatus("スプレッドシート復元をキャンセルしました");
