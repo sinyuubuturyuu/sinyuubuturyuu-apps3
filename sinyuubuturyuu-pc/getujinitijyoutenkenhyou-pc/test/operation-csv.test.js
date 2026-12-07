@@ -48,12 +48,45 @@ test("lists named CSV drivers for the selected vehicle and fiscal months", async
   assert.deepEqual(operationDriversForMonths(null, ["2026-12"], plate), new Map());
 });
 
-test("reports rows that lack a valid date or identifiable vehicle while using valid rows", async () => {
-  const result = await importOperationCsvFiles([csv("issues.csv", "運行日時,車両名,備考\n"
-    + "2027/02/29,大阪100あ1234,\n2027/03/01,トラック,\n2027/03/01,大阪100あ1234,\"改行,あり\n確認\"")]);
-  assert.deepEqual(result.months.get("2027-03").get("大阪100あ1234"), new Set([1]));
-  assert.match(result.issues[0], /issues\.csv データ行 1.+運行日時/);
-  assert.match(result.issues[1], /issues\.csv データ行 2.+2027-03-01.+車両/);
+test("reports each row error with its column and keeps valid rows after errors", async () => {
+  const result = await importOperationCsvFiles([csv("issues.csv", "\n運行日時,車両名,備考\n"
+    + "2027/02/29,大阪100あ1234,\n"
+    + "2027/03/01,トラック,\n"
+    + "2027/03/01,大阪100あ1234\n"
+    + "\n"
+    + "2027/03/02,大阪100あ1234,\"改行,あり\n確認\"\n"
+    + "2027/3/03,大阪100あ1234,")]);
+  assert.deepEqual(result.months.get("2027-03").get("大阪100あ1234"), new Set([2]));
+  assert.deepEqual(result.issues.map(({ fileName, rowNumber, date }) => [fileName, rowNumber, date]), [
+    ["issues.csv", 3, undefined],
+    ["issues.csv", 4, "2027-03-01"],
+    ["issues.csv", 5, undefined],
+    ["issues.csv", 8, undefined]
+  ]);
+  assert.match(result.issues[0].message, /「運行日時」欄.+年4桁\/月2桁\/日2桁/);
+  assert.match(result.issues[1].message, /「車両ナンバー」欄がありません。車両名「トラック」からも.+欄を追加/);
+  assert.match(result.issues[2].message, /列数が見出しと一致しません（見出しは3列、この行は2列）/);
+  assert.match(result.issues[3].message, /「運行日時」欄/);
+});
+
+test("reports data row 378 as Excel row 379 after a quoted multiline cell", async () => {
+  const fileName = "日報車輌明細2026年8月.csv";
+  const result = await importOperationCsvFiles([csv(fileName, [
+    "運行日時,車両ナンバー,車両名,備考",
+    '2026/08/06,,大阪100あ1234,"備考の1行目\r\n2行目"',
+    ...Array(376).fill("2026/08/06,大阪100あ1234,,"),
+    "2026/08/07,,車両34,",
+    "2026-08-08,大阪100あ5678,,"
+  ].join("\r\n"))]);
+  assert.deepEqual(result.issues, [{
+    fileName,
+    rowNumber: 379,
+    date: "2026-08-07",
+    message: "「車両ナンバー」欄が空欄です。車両名「車両34」からもナンバーを特定できません。「車両ナンバー」欄に正しいナンバーを入力し、CSVを再取り込みしてください。"
+  }]);
+  assert.deepEqual(result.months.get("2026-08"), new Map([
+    ["大阪100あ1234", new Set([6])], ["大阪100あ5678", new Set([8])]
+  ]));
 });
 
 test("reports missing required columns and broken quoting with a file name", async () => {
