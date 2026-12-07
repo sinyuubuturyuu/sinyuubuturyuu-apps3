@@ -56,6 +56,7 @@ const EXCEL_DRAWING_RELATIONSHIP_TYPE = "http://schemas.openxmlformats.org/offic
 const EXCEL_PNG_CONTENT_TYPE = "image/png";
 const EXCEL_EMUS_PER_PIXEL = 9525;
 const EXCEL_BOTTOM_STAMP_ROW_SPAN = 2;
+const EXCEL_BOTTOM_STAMP_PADDING_PIXELS = 3;
 const EXCEL_STAMP_IMAGE_SIZES = {
   large: { width: 54, height: 54 },
   small: { width: 23, height: 23 }
@@ -234,6 +235,7 @@ const titleHeadEl = document.getElementById("titleHead");
 const operationHeadEl = document.getElementById("operationHead");
 const maintenanceHeadEl = document.getElementById("maintenanceHead");
 const driverHeadEl = document.getElementById("driverHead");
+const downloadExcelBtnEl = document.getElementById("downloadExcelBtn");
 const exportExcelBtnEl = document.getElementById("exportExcelBtn");
 const restoreExcelBtnEl = document.getElementById("restoreExcelBtn");
 const helpBtnEl = document.getElementById("helpBtn");
@@ -2936,14 +2938,16 @@ function createDrawingAnchor(worksheetDoc, placement, relationshipId, shapeId) {
   const avLstNode = worksheetDoc.createElementNS(EXCEL_DRAWING_MAIN_NAMESPACE, "a:avLst");
   const clientDataNode = worksheetDoc.createElementNS(EXCEL_DRAWING_NAMESPACE, "xdr:clientData");
   const { width, height, columnNumber, rowNumber, columnOffset = 0, rowOffset = 0 } = placement;
+  const widthEmu = Math.round(width * EXCEL_EMUS_PER_PIXEL);
+  const heightEmu = Math.round(height * EXCEL_EMUS_PER_PIXEL);
 
   appendTextElement(fromNode, EXCEL_DRAWING_NAMESPACE, "xdr:col", columnNumber - 1);
   appendTextElement(fromNode, EXCEL_DRAWING_NAMESPACE, "xdr:colOff", columnOffset);
   appendTextElement(fromNode, EXCEL_DRAWING_NAMESPACE, "xdr:row", rowNumber - 1);
   appendTextElement(fromNode, EXCEL_DRAWING_NAMESPACE, "xdr:rowOff", rowOffset);
 
-  extNode.setAttribute("cx", String(width * EXCEL_EMUS_PER_PIXEL));
-  extNode.setAttribute("cy", String(height * EXCEL_EMUS_PER_PIXEL));
+  extNode.setAttribute("cx", String(widthEmu));
+  extNode.setAttribute("cy", String(heightEmu));
 
   cNvPrNode.setAttribute("id", String(shapeId));
   cNvPrNode.setAttribute("name", `Stamp ${shapeId}`);
@@ -2959,8 +2963,8 @@ function createDrawingAnchor(worksheetDoc, placement, relationshipId, shapeId) {
 
   offNode.setAttribute("x", "0");
   offNode.setAttribute("y", "0");
-  picExtNode.setAttribute("cx", String(width * EXCEL_EMUS_PER_PIXEL));
-  picExtNode.setAttribute("cy", String(height * EXCEL_EMUS_PER_PIXEL));
+  picExtNode.setAttribute("cx", String(widthEmu));
+  picExtNode.setAttribute("cy", String(heightEmu));
   xfrmNode.append(offNode, picExtNode);
   prstGeomNode.setAttribute("prst", "rect");
   prstGeomNode.append(avLstNode);
@@ -3011,9 +3015,7 @@ function getStampPlacementsForRecord(recordData = {}) {
     placements.push({
       name: stampName,
       size: "small",
-      cellRef: `${EXCEL_DAY_COLUMNS[day - 1]}${EXCEL_BOTTOM_STAMP_ROW}`,
-      columnOffset: 0,
-      rowOffset: 0
+      cellRef: `${EXCEL_DAY_COLUMNS[day - 1]}${EXCEL_BOTTOM_STAMP_ROW}`
     });
   }
 
@@ -3022,6 +3024,39 @@ function getStampPlacementsForRecord(recordData = {}) {
     ...parseCellReference(placement.cellRef),
     ...(EXCEL_STAMP_IMAGE_SIZES[placement.size] || EXCEL_STAMP_IMAGE_SIZES.small)
   }));
+}
+
+function fitBottomStampToCell(worksheetDoc, placement) {
+  const { columnNumber, rowNumber, width, height } = placement;
+  const sheetFormat = worksheetDoc.getElementsByTagNameNS(EXCEL_SHEET_NAMESPACE, "sheetFormatPr")[0];
+  const column = Array.from(worksheetDoc.getElementsByTagNameNS(EXCEL_SHEET_NAMESPACE, "col"))
+    .find((node) => Number(node.getAttribute("min")) <= columnNumber
+      && Number(node.getAttribute("max")) >= columnNumber);
+  const columnWidth = Number(column?.getAttribute("width") ?? sheetFormat?.getAttribute("defaultColWidth") ?? 8.43);
+  // OOXML stores column widths in maximum digit widths (7 px for the template's Calibri 11).
+  const maxDigitWidth = 7;
+  const cellWidth = Math.floor((columnWidth + Math.floor(128 / maxDigitWidth) / 256) * maxDigitWidth);
+
+  const rows = getWorksheetRowsMap(worksheetDoc);
+  const defaultRowHeight = sheetFormat?.getAttribute("defaultRowHeight") ?? 15;
+  let cellHeightPoints = 0;
+  for (let row = rowNumber; row < rowNumber + EXCEL_BOTTOM_STAMP_ROW_SPAN; row += 1) {
+    cellHeightPoints += Number(rows.get(row)?.getAttribute("ht") ?? defaultRowHeight);
+  }
+  const cellHeight = cellHeightPoints * 96 / 72;
+  const padding = EXCEL_BOTTOM_STAMP_PADDING_PIXELS;
+  const scale = Math.min(1, (cellWidth - 2 * padding) / width, (cellHeight - 2 * padding) / height);
+  if (scale <= 0) return null;
+
+  const fittedWidth = width * scale;
+  const fittedHeight = height * scale;
+  return {
+    ...placement,
+    width: fittedWidth,
+    height: fittedHeight,
+    columnOffset: Math.round((cellWidth - fittedWidth) / 2 * EXCEL_EMUS_PER_PIXEL),
+    rowOffset: Math.round((cellHeight - fittedHeight) / 2 * EXCEL_EMUS_PER_PIXEL)
+  };
 }
 
 async function applyStampImagesToWorksheet(workbook, worksheetDoc, worksheetPath, placements, stampMediaStore) {
@@ -3054,6 +3089,11 @@ async function applyStampImagesToWorksheet(workbook, worksheetDoc, worksheetPath
     if (!image) {
       continue;
     }
+    const imagePlacement = { ...placement, ...image };
+    const anchorPlacement = placement.rowNumber === EXCEL_BOTTOM_STAMP_ROW
+      ? fitBottomStampToCell(worksheetDoc, imagePlacement)
+      : imagePlacement;
+    if (!anchorPlacement) continue;
 
     const relationshipId = `rId${nextRelationshipIndex}`;
     nextRelationshipIndex += 1;
@@ -3064,7 +3104,7 @@ async function applyStampImagesToWorksheet(workbook, worksheetDoc, worksheetPath
     relationshipNode.setAttribute("Target", `../media/${getZipBaseName(image.mediaPath)}`);
     drawingRelationshipsRoot.append(relationshipNode);
 
-    drawingRoot.append(createDrawingAnchor(drawingDoc, { ...placement, ...image }, relationshipId, nextShapeId));
+    drawingRoot.append(createDrawingAnchor(drawingDoc, anchorPlacement, relationshipId, nextShapeId));
     nextShapeId += 1;
   }
 
@@ -3478,11 +3518,50 @@ function buildExcelRestorePayload(fiscalYearRecords, vehicle, driverIdentity) {
   };
 }
 
+function fitExcelMonthToPrintedPage(workbookDoc, worksheetDoc, sheetName, sheetIndex) {
+  const pageSetup = worksheetDoc.getElementsByTagNameNS(EXCEL_SHEET_NAMESPACE, "pageSetup")[0];
+  const pageSetupProperties = worksheetDoc.getElementsByTagNameNS(EXCEL_SHEET_NAMESPACE, "pageSetUpPr")[0];
+  const pageMargins = worksheetDoc.getElementsByTagNameNS(EXCEL_SHEET_NAMESPACE, "pageMargins")[0];
+  pageSetupProperties.setAttribute("fitToPage", "1");
+  pageSetup.setAttribute("paperSize", "9"); // A4
+  pageSetup.setAttribute("orientation", "landscape");
+  pageSetup.setAttribute("fitToWidth", "1");
+  pageSetup.setAttribute("fitToHeight", "1");
+  pageSetup.removeAttribute("scale");
+  pageMargins.setAttribute("left", "0.25");
+  pageMargins.setAttribute("right", "0.25");
+  pageMargins.setAttribute("top", "0.35");
+  pageMargins.setAttribute("bottom", "0.35");
+
+  const lastColumn = EXCEL_DAY_COLUMNS.at(-1);
+  let lastRow = parseCellReference(EXCEL_FOOTNOTE_CELL).rowNumber;
+  // Each line of the maintenance notes is written in a full-width merged cell.
+  for (const merge of worksheetDoc.getElementsByTagNameNS(EXCEL_SHEET_NAMESPACE, "mergeCell")) {
+    const [start, end] = merge.getAttribute("ref").split(":");
+    const { rowNumber } = parseCellReference(start);
+    if (start === `A${rowNumber}` && end === `${lastColumn}${rowNumber}`) {
+      lastRow = Math.max(lastRow, rowNumber);
+    }
+  }
+
+  let definedNames = workbookDoc.getElementsByTagNameNS(EXCEL_SHEET_NAMESPACE, "definedNames")[0];
+  if (!definedNames) {
+    definedNames = workbookDoc.createElementNS(EXCEL_SHEET_NAMESPACE, "definedNames");
+    workbookDoc.getElementsByTagNameNS(EXCEL_SHEET_NAMESPACE, "sheets")[0].after(definedNames);
+  }
+  const printArea = workbookDoc.createElementNS(EXCEL_SHEET_NAMESPACE, "definedName");
+  printArea.setAttribute("name", "_xlnm.Print_Area");
+  printArea.setAttribute("localSheetId", String(sheetIndex));
+  printArea.textContent = `'${sheetName.replaceAll("'", "''")}'!$A$1:$${lastColumn}$${lastRow}`;
+  definedNames.append(printArea);
+}
+
 async function downloadExcel(options = {}) {
   if (state.view.csvOnly) return;
   const {
     fileName = buildExcelFileName(),
-    statusLabel = "スプレッドシート"
+    statusLabel = "スプレッドシート",
+    fitPrintPage = false
   } = options;
   const vehicle = vehicleEl.value.trim();
   const driverIdentity = getDriverIdentity();
@@ -3525,8 +3604,9 @@ async function downloadExcel(options = {}) {
     throw new Error("Excelテンプレート内の出力先シートが見つかりません");
   }
 
-  for (const sheetTarget of annualSheetTargets) {
-    const sheetRecord = fiscalYearRecords.find((entry) => entry.sheetName === sheetTarget.sheet.getAttribute("name"));
+  for (const [sheetIndex, sheetTarget] of annualSheetTargets.entries()) {
+    const sheetName = sheetTarget.sheet.getAttribute("name");
+    const sheetRecord = fiscalYearRecords.find((entry) => entry.sheetName === sheetName);
     const worksheetFile = workbook.file(sheetTarget.path);
     if (!worksheetFile) {
       throw new Error(`Excelテンプレートのワークシートを開けません: ${sheetTarget.path}`);
@@ -3547,6 +3627,9 @@ async function downloadExcel(options = {}) {
       getStampPlacementsForRecord(recordState),
       stampMediaStore
     );
+    if (fitPrintPage) {
+      fitExcelMonthToPrintedPage(workbookDoc, worksheetDoc, sheetName, sheetIndex);
+    }
     setWorksheetSelected(worksheetDoc, sheetTarget.path === targetSheet.path);
     workbook.file(sheetTarget.path, serializeXmlDocument(worksheetDoc));
   }
@@ -4255,13 +4338,15 @@ function updateInspectionControls() {
   const locked = state.busy || Boolean(maintenanceNoteDialogResolve);
   if (locked) dailyBulkCheckClicks = null;
   const hasVehicle = Boolean(state.view.vehicle);
+  const excelExportDisabled = locked || !hasVehicle || Boolean(state.view.csvOnly);
   monthEl.disabled = locked;
   vehicleEl.disabled = locked || state.referenceLoading;
   driverEl.disabled = locked || !hasVehicle;
   loadBtnEl.disabled = locked || !hasVehicle;
   saveBtnEl.disabled = locked || !canEditInspection();
   newDriverBtnEl.disabled = locked || !hasVehicle || !newDriverOptions().length;
-  exportExcelBtnEl.disabled = locked || !hasVehicle || Boolean(state.view.csvOnly);
+  downloadExcelBtnEl.disabled = excelExportDisabled;
+  exportExcelBtnEl.disabled = excelExportDisabled;
   restoreExcelBtnEl.disabled = locked;
   inspectionTableEl.classList.toggle("is-readonly", !canEditInspection() || locked);
 }
@@ -4578,6 +4663,10 @@ saveBtnEl.addEventListener("click", () => {
 
 document.getElementById("operationManagerSlot").addEventListener("click", handleOperationManagerClick);
 document.getElementById("maintenanceManagerSlot").addEventListener("click", handleMaintenanceManagerClick);
+
+downloadExcelBtnEl.addEventListener("click", () => {
+  void runInspectionAction(() => downloadExcel({ statusLabel: "Excel", fitPrintPage: true }), "Excelファイル出力失敗");
+});
 
 exportExcelBtnEl.addEventListener("click", () => {
   void runInspectionAction(downloadExcel, "スプレッドシート保存失敗");
