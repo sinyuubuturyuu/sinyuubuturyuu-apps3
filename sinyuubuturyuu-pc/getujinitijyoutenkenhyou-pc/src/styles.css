@@ -104,6 +104,7 @@ button:disabled { opacity: 0.5; cursor: default; }
 .operation-csv button { padding: 0 12px; }
 .operation-csv button:disabled { opacity: 0.5; cursor: default; }
 .operation-csv p { margin: 6px 0; overflow-wrap: anywhere; }
+.operation-csv summary { cursor: pointer; }
 .operation-csv details ul { max-height: 8em; margin: 4px 0; overflow: auto; }
 
 @media screen {
@@ -115,7 +116,6 @@ button:disabled { opacity: 0.5; cursor: default; }
     transform: translate(-50%, -50%);
     border: 2px solid #0d7088;
     border-radius: 50%;
-    pointer-events: none;
   }
   #datesRow th[data-day] { position: relative; }
   .operation-driver-tooltip {
