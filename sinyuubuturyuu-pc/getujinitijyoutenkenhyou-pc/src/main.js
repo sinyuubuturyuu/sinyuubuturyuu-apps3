@@ -224,6 +224,10 @@ const monthTabsEl = document.getElementById("monthTabs");
 const inspectionTableEl = document.getElementById("inspectionTable");
 const datesRowEl = document.getElementById("datesRow");
 const daysRowEl = document.getElementById("daysRow");
+const operationDriverTooltipEl = document.createElement("div");
+operationDriverTooltipEl.className = "operation-driver-tooltip";
+operationDriverTooltipEl.hidden = true;
+document.body.append(operationDriverTooltipEl);
 const bodyEl = document.getElementById("inspectionBody");
 const maintenanceFooterRowEl = document.getElementById("maintenanceFooterRow");
 const titleHeadEl = document.getElementById("titleHead");
@@ -1622,8 +1626,42 @@ function toWeekdayLabel(year, month, day) {
   return labels[dayOfWeek];
 }
 
+function hideOperationDriverTooltip() {
+  operationDriverTooltipEl.hidden = true;
+}
+
+function showOperationDriverTooltip(cell, day) {
+  if (!isSummaryView()) return;
+  const marker = cell.querySelector(".operation-day-marker");
+  if (!marker) return;
+
+  const vehicle = operationIdentityKey(vehicleEl.value);
+  const drivers = operationCsvResult.driversByMonth.get(state.activeMonthKey)?.get(vehicle);
+  const names = [...(drivers?.values() || [])]
+    .filter(({ days }) => days.has(day))
+    .map(({ name }) => name);
+
+  const heading = document.createElement("strong");
+  heading.textContent = `${day}日の運転者（運行CSV）`;
+  if (!names.length) names.push("運行CSVに運転者名の記載なし");
+  operationDriverTooltipEl.replaceChildren(heading, ...names.map((name) => {
+    const line = document.createElement("div");
+    line.textContent = name;
+    return line;
+  }));
+
+  operationDriverTooltipEl.hidden = false;
+  const { left, width, bottom } = marker.getBoundingClientRect();
+  const tooltipWidth = operationDriverTooltipEl.offsetWidth;
+  const viewportWidth = document.documentElement.clientWidth;
+  const centeredLeft = left + (width - tooltipWidth) / 2;
+  operationDriverTooltipEl.style.left = `${Math.max(4, Math.min(centeredLeft, viewportWidth - tooltipWidth - 4))}px`;
+  operationDriverTooltipEl.style.top = `${bottom + 4}px`;
+}
+
 function renderOperationCsv() {
   const result = operationCsvResult;
+  hideOperationDriverTooltip();
   datesRowEl.querySelectorAll(".operation-day-marker").forEach((marker) => marker.remove());
   if (!result) return;
 
@@ -1657,6 +1695,9 @@ function renderOperationCsv() {
     marker.setAttribute("aria-label", showAll ? "車両の運行日" : "車両の運行日・選択した運転者に該当");
     cell.append(marker);
   }
+
+  const hoveredCell = datesRowEl.querySelector("th[data-day]:hover");
+  if (hoveredCell) showOperationDriverTooltip(hoveredCell, Number(hoveredCell.dataset.day));
 }
 
 function setOperationCsvResult(result) {
@@ -1746,6 +1787,8 @@ function renderDays() {
     dateTh.addEventListener("click", () => {
       void markHolidayForDay(day);
     });
+    dateTh.addEventListener("pointerenter", () => showOperationDriverTooltip(dateTh, day));
+    dateTh.addEventListener("pointerleave", hideOperationDriverTooltip);
     datesRowEl.append(dateTh);
 
     const dowTh = document.createElement("th");
@@ -4497,6 +4540,8 @@ window.addEventListener("beforeunload", (event) => {
   }
 });
 window.addEventListener("resize", syncToolbarWidth);
+window.addEventListener("resize", hideOperationDriverTooltip);
+window.addEventListener("scroll", hideOperationDriverTooltip, { capture: true });
 
 
 operationCsvImportEl.disabled = false;
