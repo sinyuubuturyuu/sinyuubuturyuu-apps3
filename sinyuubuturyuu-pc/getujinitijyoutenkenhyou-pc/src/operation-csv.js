@@ -33,7 +33,9 @@ function decodeCsv(bytes) {
 
 async function readOperationRows(file) {
   try {
-    const [header, ...rows] = parseCsv(decodeCsv(await file.arrayBuffer()), { strict: true });
+    const records = parseCsv(decodeCsv(await file.arrayBuffer()), { strict: true, includeEmptyRows: true });
+    const headerIndex = records.findIndex((row) => row.some((cell) => cell !== ""));
+    const header = records[headerIndex];
     if (!header) throw new Error("CSVが空です");
     const names = header.map((name) => name.trim());
     const relevantColumns = ["運行日時", "車両ナンバー", "車両名"];
@@ -46,19 +48,39 @@ async function readOperationRows(file) {
     if (invalidColumns.length) {
       throw new Error(`必須列の不足または重複（${invalidColumns.join("、")}）`);
     }
-    if (!rows.length) throw new Error("運行データがありません");
-
-    return rows.map((row, index) => {
-      const source = `${file.name} データ行 ${index + 1}`;
-      if (row.length !== header.length) return { issue: `${source}：列数が見出しと異なります` };
+    const rows = [];
+    for (let index = headerIndex + 1; index < records.length; index += 1) {
+      const row = records[index];
+      if (row.every((cell) => cell === "")) continue;
+      const location = { fileName: file.name, rowNumber: index + 1 };
+      if (row.length !== header.length) {
+        const message = `列数が見出しと一致しません（見出しは${header.length}列、この行は${row.length}列）。見出しに合わせてこの行の列を直し、CSVを再取り込みしてください。`;
+        rows.push({ issue: { ...location, message } });
+        continue;
+      }
       const date = parseDate(row[dateIndex].trim());
-      const nameAsPlate = operationIdentityKey(row[vehicleNameIndex] || "");
+      if (!date) {
+        const message = "「運行日時」欄から日付を読み取れません。「年4桁/月2桁/日2桁」（例 2026/08/07）で正しい日付を入力し、CSVを再取り込みしてください。";
+        rows.push({ issue: { ...location, message } });
+        continue;
+      }
+      const vehicleName = (row[vehicleNameIndex] || "").trim();
+      const nameAsPlate = operationIdentityKey(vehicleName);
       const vehicle = operationIdentityKey(row[plateIndex] || "") || (platePattern.test(nameAsPlate) ? nameAsPlate : "");
-      if (!date) return { issue: `${source}：運行日時から対象日を特定できません` };
-      if (!vehicle) return { issue: `${source}（${date}）：車両ナンバー・車両名から車両を特定できません` };
+      if (!vehicle) {
+        const plateProblem = plateIndex < 0 ? "「車両ナンバー」欄がありません。" : "「車両ナンバー」欄が空欄です。";
+        const nameProblem = vehicleName ? `車両名「${vehicleName}」からもナンバーを特定できません。`
+          : "車両名からもナンバーを特定できません。";
+        const fix = plateIndex < 0 ? "「車両ナンバー」欄を追加して正しいナンバーを入力し、CSVを再取り込みしてください。"
+          : "「車両ナンバー」欄に正しいナンバーを入力し、CSVを再取り込みしてください。";
+        rows.push({ issue: { ...location, date, message: plateProblem + nameProblem + fix } });
+        continue;
+      }
       const driverName = hasDriverColumn ? row[driverIndex].trim().replace(/\s+/g, " ") : "";
-      return { date, vehicle, driverName };
-    });
+      rows.push({ date, vehicle, driverName });
+    }
+    if (!rows.length) throw new Error("運行データがありません");
+    return rows;
   } catch (error) {
     throw new Error(`${file.name}：${error.message}`);
   }

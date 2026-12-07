@@ -937,7 +937,16 @@ function isDayInspectionComplete(recordState = {}, day) {
   return getDayInspectionValues(recordState, day).every((value) => value && value !== HOLIDAY_MARK);
 }
 
+function hasInspectionConflicts(conflicts) {
+  return Boolean(conflicts && (Object.keys(conflicts.checks).length
+    || Object.keys(conflicts.stamps).length || conflicts.holidays.length));
+}
+
 function isMonthRecordComplete(monthKey, recordState = {}) {
+  if (hasInspectionConflicts(recordState.conflicts)) {
+    return false;
+  }
+
   const { year, month } = parseYearMonthKey(monthKey);
   const daysInMonth = getDaysInMonth(year, month);
   const holidayDays = new Set(mergeHolidayDays(recordState.holidayDays || [], recordState.checks || {}, daysInMonth));
@@ -1000,7 +1009,7 @@ function renderMonthTabs() {
     const monthRecord = entry.monthKey === state.activeMonthKey
       ? snapshotCurrentMonthState()
       : state.recordsByMonth[entry.monthKey];
-    const isComplete = !isSummaryView() && isMonthRecordComplete(entry.monthKey, monthRecord);
+    const isComplete = isMonthRecordComplete(entry.monthKey, monthRecord);
     const hasContent = monthRecordHasContent(monthRecord);
     if (isComplete) {
       button.classList.add("is-complete");
@@ -1642,8 +1651,8 @@ function showOperationDriverTooltip(cell, day) {
     .map(({ name }) => name);
 
   const heading = document.createElement("strong");
-  heading.textContent = `${day}日の運転者（運行CSV）`;
-  if (!names.length) names.push("運行CSVに運転者名の記載なし");
+  heading.textContent = `${day}日の運転者（日報車両明細CSV）`;
+  if (!names.length) names.push("日報車両明細CSVに運転者名の記載なし");
   operationDriverTooltipEl.replaceChildren(heading, ...names.map((name) => {
     const line = document.createElement("div");
     line.textContent = name;
@@ -1705,10 +1714,11 @@ function setOperationCsvResult(result) {
   const issues = result?.issues || [];
   operationCsvIssuesEl.open = false;
   operationCsvIssuesEl.hidden = !issues.length;
-  operationCsvIssuesEl.querySelector("summary").textContent = `運行日を判定できなかった行 ${issues.length}件`;
-  operationCsvIssuesEl.querySelector("ul").replaceChildren(...issues.map((issue) => {
+  operationCsvIssuesEl.querySelector("summary").textContent = `取り込めなかった行 ${issues.length}件`;
+  operationCsvIssuesEl.querySelector("ul").replaceChildren(...issues.map(({ fileName, rowNumber, date, message }) => {
     const item = document.createElement("li");
-    item.textContent = issue;
+    const dateLabel = date ? `（${date.replaceAll("-", "/")}）` : "";
+    item.append(`${fileName} の${rowNumber}行目${dateLabel}`, document.createElement("br"), message);
     return item;
   }));
   operationCsvResultEl.hidden = !result;
@@ -1739,16 +1749,16 @@ async function applyOperationCsv(files) {
   operationCsvJob = job;
   operationCsvImportEl.disabled = true;
   operationCsvClearEl.disabled = true;
-  setOperationCsvStatus("運行CSVを確認しています…");
+  setOperationCsvStatus("日報車両明細CSVを確認しています…");
   try {
     const result = await importOperationCsvFiles(files);
     if (operationCsvJob !== job) return;
     setOperationCsvResult(result);
-    setOperationCsvStatus("運行CSVを反映しました。");
+    setOperationCsvStatus("日報車両明細CSVを反映しました。");
   } catch (error) {
     if (operationCsvJob !== job) return;
     const previous = operationCsvResult ? " 前回の反映結果を表示しています。" : "";
-    setOperationCsvStatus(`運行CSVの取込に失敗しました。${error.message}${previous}`);
+    setOperationCsvStatus(`日報車両明細CSVの取込に失敗しました。${error.message}${previous}`);
   } finally {
     if (operationCsvJob === job) {
       operationCsvJob = null;
@@ -1820,7 +1830,7 @@ function showHelp() {
     "全運転者では車両の記録をまとめて確認できます。編集・保存は個別の運転者を選んでください。",
     "個別表示では日付を押すと休日を設定・解除できます。",
     "日付列の一番上の点検セルを2秒以内に5回押すと、その日の空欄にレ点を入れます。もう一度5回押すと、一括入力したレ点を取り消します。",
-    "丸は運行CSVの運行日に表示します。個別表示では、選んだ運転者の点検入力またはCSVの運行記録がある日に表示します。"
+    "丸は日報車両明細CSVの運行日に表示します。個別表示では、選んだ運転者の点検入力またはCSVの運行記録がある日に表示します。"
   ].join("\n");
   setStatus(message);
   void alertInPage(message);
@@ -1959,13 +1969,11 @@ function syncHeaderInfo() {
   driverTextEl.textContent = stripDriverReading(driverEl.value) || "全運転者";
   summaryNoticeEl.hidden = (!isSummaryView() && !state.view.csvOnly) || !vehicleEl.value;
   if (state.view.csvOnly) {
-    summaryNoticeEl.textContent = "運行CSVにある運転者です。この車両・年度の点検記録はありません。";
+    summaryNoticeEl.textContent = "日報車両明細CSVにある運転者です。この車両・年度の点検記録はありません。";
     return;
   }
   if (!summaryNoticeEl.hidden) {
-    const hasConflicts = state.conflicts && (Object.keys(state.conflicts.checks).length
-      || Object.keys(state.conflicts.stamps).length || state.conflicts.holidays.length);
-    summaryNoticeEl.textContent = hasConflicts
+    summaryNoticeEl.textContent = hasInspectionConflicts(state.conflicts)
       ? "全運転者の集約表示（閲覧専用）。「競」や色付きの日付は競合です。運転者を選ぶと個別の内容を確認できます。"
       : "全運転者の集約表示（閲覧専用）";
   }
@@ -4280,7 +4288,7 @@ function syncInspectionSelectors() {
   for (const option of driverEl.options) {
     if (!option.value || savedDriverForName(state.vehicleDrivers, option.value)) continue;
     if (option.value === state.view.driver && !state.view.csvOnly) continue;
-    option.textContent = `${option.value}（運行CSV）`;
+    option.textContent = `${option.value}（日報車両明細CSV）`;
   }
 }
 

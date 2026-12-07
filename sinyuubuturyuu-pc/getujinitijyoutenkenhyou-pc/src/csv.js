@@ -1,4 +1,4 @@
-export function parseCsv(text, { strict = false } = {}) {
+export function parseCsv(text, { strict = false, includeEmptyRows = false } = {}) {
   const rows = [];
   let row = [];
   let value = "";
@@ -63,5 +63,5 @@ export function parseCsv(text, { strict = false } = {}) {
     rows.push(row);
   }
 
-  return rows.filter((csvRow) => csvRow.some((cell) => cell !== ""));
+  return includeEmptyRows ? rows : rows.filter((csvRow) => csvRow.some((cell) => cell !== ""));
 }
