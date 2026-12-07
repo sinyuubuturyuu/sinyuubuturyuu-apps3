@@ -54,17 +54,20 @@
     <section class="operation-csv" aria-label="日報車両明細CSV">
       <div class="operation-csv-actions">
         <button id="operationCsvImport" type="button" disabled>日報車両明細CSVを反映</button>
-        <button id="operationCsvClear" type="button" disabled>運行日の丸をクリア</button>
+        <button id="operationCsvClear" type="button" disabled>〇をクリア</button>
         <input id="operationCsvFiles" type="file" accept=".csv,text/csv" multiple hidden />
       </div>
       <p id="operationCsvStatus" role="status" hidden></p>
-      <div id="operationCsvResult" hidden>
-        <p id="operationCsvSummary"></p>
-        <details id="operationCsvIssues" hidden>
-          <summary></summary>
-          <ul></ul>
-        </details>
-      </div>
+      <details id="operationCsvResult" hidden>
+        <summary>取込結果を見る</summary>
+        <p id="operationCsvSelection"></p>
+        <p id="operationCsvMonthlyCounts"></p>
+        <p id="operationCsvFileNames"></p>
+      </details>
+      <details id="operationCsvIssues" hidden>
+        <summary></summary>
+        <ul></ul>
+      </details>
     </section>
   </header>
 

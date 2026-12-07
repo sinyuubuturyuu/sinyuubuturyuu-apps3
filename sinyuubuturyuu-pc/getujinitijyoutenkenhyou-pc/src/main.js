@@ -244,7 +244,9 @@ const operationCsvClearEl = document.getElementById("operationCsvClear");
 const operationCsvFilesEl = document.getElementById("operationCsvFiles");
 const operationCsvStatusEl = document.getElementById("operationCsvStatus");
 const operationCsvResultEl = document.getElementById("operationCsvResult");
-const operationCsvSummaryEl = document.getElementById("operationCsvSummary");
+const operationCsvSelectionEl = document.getElementById("operationCsvSelection");
+const operationCsvMonthlyCountsEl = document.getElementById("operationCsvMonthlyCounts");
+const operationCsvFileNamesEl = document.getElementById("operationCsvFileNames");
 const operationCsvIssuesEl = document.getElementById("operationCsvIssues");
 const maintenanceNoteModalEl = document.getElementById("maintenanceNoteModal");
 const maintenanceNoteModalDayEl = document.getElementById("maintenanceNoteModalDay");
@@ -1641,21 +1643,19 @@ function hideOperationDriverTooltip() {
   operationDriverTooltipEl.hidden = true;
 }
 
-function showOperationDriverTooltip(cell, day) {
-  if (!isSummaryView()) return;
-  const marker = cell.querySelector(".operation-day-marker");
-  if (!marker) return;
-
-  const vehicle = operationIdentityKey(vehicleEl.value);
-  const drivers = operationCsvResult.driversByMonth.get(state.activeMonthKey)?.get(vehicle);
+function showOperationDriverTooltip(marker, day) {
+  const vehicle = vehicleEl.value;
+  const drivers = operationCsvResult.driversByMonth.get(state.activeMonthKey)?.get(operationIdentityKey(vehicle));
   const names = [...(drivers?.values() || [])]
     .filter(({ days }) => days.has(day))
     .map(({ name }) => name);
 
   const heading = document.createElement("strong");
   heading.textContent = `${day}日の運転者（日報車両明細CSV）`;
+  const vehicleLine = document.createElement("div");
+  vehicleLine.textContent = `車番 ${vehicle}`;
   if (!names.length) names.push("日報車両明細CSVに運転者名の記載なし");
-  operationDriverTooltipEl.replaceChildren(heading, ...names.map((name) => {
+  operationDriverTooltipEl.replaceChildren(heading, vehicleLine, ...names.map((name) => {
     const line = document.createElement("div");
     line.textContent = name;
     return line;
@@ -1690,25 +1690,32 @@ function renderOperationCsv() {
     const days = showAll ? operationDays : new Set([...operationDays].filter((day) =>
       driverOperationDays?.has(day) || (!csvOnly && record && !record.holidayDays.includes(day) && dayHasAnyInspectionInput(record, day))));
     if (activeMonth) markedDays = days;
-    monthlyCounts.push(`${month} ${days.size}日`);
+    const { year, month: monthNumber } = parseYearMonthKey(month);
+    monthlyCounts.push(`${year}年${monthNumber}月 ${days.size}日`);
   }
-  const selection = vehicle ? `車番 ${vehicleEl.value}・${driverEl.value || "全運転者"}` : "車番を選択してください";
-  const description = showAll ? "車両の全運行日"
-    : csvOnly ? "選んだ運転者がCSV上でその車両を運行した日"
-      : "車両の運行日のうち、選んだ運転者の点検入力またはCSVの運行記録がある日";
-  operationCsvSummaryEl.textContent = `取込ファイル ${result.fileNames.join("、")} ／ ${selection} ／ ${monthlyCounts.join("、")}。丸は${description}に表示します。`;
+  operationCsvSelectionEl.textContent = vehicle
+    ? `車番 ${vehicleEl.value}（${driverEl.value || "全運転者"}）`
+    : "車番を選択してください";
+  operationCsvMonthlyCountsEl.textContent = vehicle
+    ? `運行日数 ${monthlyCounts.length ? monthlyCounts.join("、") : "該当なし"}`
+    : "";
+  operationCsvFileNamesEl.textContent = `取込ファイル ${result.fileNames.join("、")}`;
 
   for (const cell of datesRowEl.querySelectorAll("th[data-day]")) {
-    if (!markedDays.has(Number(cell.dataset.day))) continue;
+    const day = Number(cell.dataset.day);
+    if (!markedDays.has(day)) continue;
     const marker = document.createElement("span");
     marker.className = "operation-day-marker";
+    marker.title = "";
     marker.setAttribute("role", "img");
     marker.setAttribute("aria-label", showAll ? "車両の運行日" : "車両の運行日・選択した運転者に該当");
+    marker.addEventListener("pointerenter", () => showOperationDriverTooltip(marker, day));
+    marker.addEventListener("pointerleave", hideOperationDriverTooltip);
     cell.append(marker);
   }
 
-  const hoveredCell = datesRowEl.querySelector("th[data-day]:hover");
-  if (hoveredCell) showOperationDriverTooltip(hoveredCell, Number(hoveredCell.dataset.day));
+  const hoveredMarker = datesRowEl.querySelector(".operation-day-marker:hover");
+  if (hoveredMarker) showOperationDriverTooltip(hoveredMarker, Number(hoveredMarker.parentElement.dataset.day));
 }
 
 function setOperationCsvResult(result) {
@@ -1723,8 +1730,8 @@ function setOperationCsvResult(result) {
     item.append(`${fileName} の${rowNumber}行目${dateLabel}`, document.createElement("br"), message);
     return item;
   }));
+  operationCsvResultEl.open = false;
   operationCsvResultEl.hidden = !result;
-  if (!result) operationCsvSummaryEl.textContent = "";
   if (state.view.csvOnly && !csvDriversForScope().has(operationIdentityKey(state.view.driver))) {
     applyInspectionView({ ...state.view, driver: "", csvOnly: false }, state.activeMonthKey);
   } else {
@@ -1756,7 +1763,7 @@ async function applyOperationCsv(files) {
     const result = await importOperationCsvFiles(files);
     if (operationCsvJob !== job) return;
     setOperationCsvResult(result);
-    setOperationCsvStatus("日報車両明細CSVを反映しました。");
+    setOperationCsvStatus("日報車両明細CSVを反映しました。　日付の〇にマウスカーソルをやると車番と運転者がでます。");
   } catch (error) {
     if (operationCsvJob !== job) return;
     const previous = operationCsvResult ? " 前回の反映結果を表示しています。" : "";
@@ -1799,8 +1806,6 @@ function renderDays() {
     dateTh.addEventListener("click", () => {
       void markHolidayForDay(day);
     });
-    dateTh.addEventListener("pointerenter", () => showOperationDriverTooltip(dateTh, day));
-    dateTh.addEventListener("pointerleave", hideOperationDriverTooltip);
     datesRowEl.append(dateTh);
 
     const dowTh = document.createElement("th");
@@ -1829,12 +1834,14 @@ function syncToolbarWidth() {
 
 function showHelp() {
   const message = [
+    "点検表を修正・復元した後は、必ず「保存」を押してください。保存せずに画面を閉じると、修正・復元した内容は失われます。",
     "全運転者では車両の記録をまとめて確認できます。編集・保存は個別の運転者を選んでください。",
+    "「Excelファイル出力」と「スプレッドシート出力」を使うには、運転者欄で「全運転者」を選んでください。",
     "個別表示では日付を押すと休日を設定・解除できます。",
     "日付列の一番上の点検セルを2秒以内に5回押すと、その日の空欄にレ点を入れます。もう一度5回押すと、一括入力したレ点を取り消します。",
-    "丸は日報車両明細CSVの運行日に表示します。個別表示では、選んだ運転者の点検入力またはCSVの運行記録がある日に表示します。"
+    "「日報車両明細CSVを反映」で、運行記録がある日付に〇が付きます。"
   ].join("\n");
-  void alertInPage(message);
+  void alertInPage(message, "ヘルプ");
 }
 
 function trackDailyBulkCheck(day, key, initialValue, filledKeys) {
@@ -2055,7 +2062,7 @@ function confirmInPage(message, { titleText = "確認", confirmText = "OK" } = {
   });
 }
 
-function alertInPage(message) {
+function alertInPage(message, titleText = "お知らせ") {
   if (typeof HTMLDialogElement !== "function") {
     setStatus(message, true);
     return Promise.resolve();
@@ -2063,7 +2070,7 @@ function alertInPage(message) {
 
   return new Promise((resolve) => {
     const dialog = document.createElement("dialog");
-    dialog.setAttribute("aria-label", "お知らせ");
+    dialog.setAttribute("aria-label", titleText);
     dialog.style.maxWidth = "min(520px, calc(100vw - 32px))";
     dialog.style.border = "1px solid #d0d7de";
     dialog.style.borderRadius = "8px";
@@ -2074,7 +2081,7 @@ function alertInPage(message) {
     panel.style.padding = "20px";
 
     const title = document.createElement("h2");
-    title.textContent = "お知らせ";
+    title.textContent = titleText;
     title.style.margin = "0 0 12px";
     title.style.fontSize = "18px";
 
@@ -2254,8 +2261,7 @@ async function saveExcelBlob(excelBlob, fileName, fileHandle) {
 function buildExcelFileName() {
   const fiscalYear = `${getCurrentFiscalYearStart()}年度`;
   const vehicle = sanitizeFileNamePart(vehicleEl.value, "vehicle");
-  const driver = sanitizeFileNamePart(stripDriverReading(driverEl.value), "全運転者");
-  return `月次日常点検_${fiscalYear}_${vehicle}_${driver}.xlsx`;
+  return `月次日常点検_${fiscalYear}_${vehicle}_全運転者.xlsx`;
 }
 
 async function getJsZipModule() {
@@ -3474,48 +3480,18 @@ function sanitizeBottomStampsByDay(bottomStampsByDay = {}, year, month) {
   );
 }
 
-function buildFiscalYearExcelRecords(driverIdentity) {
+function buildFiscalYearExcelRecords() {
   syncCurrentMonthStateToAnnualMap();
   return getCurrentFiscalEntries().map((entry) => {
     const recordState = getRecordStateForMonth(entry.monthKey);
     return {
       ...entry,
       recordState,
-      driverNames: isSummaryView()
-        ? recordState.driverNames
-        : (monthRecordHasContent(recordState) ? [driverIdentity.displayValue] : [])
+      driverNames: recordState.driverNames
     };
   });
 }
 
-
-function buildExcelRestorePayload(fiscalYearRecords, vehicle, driverIdentity) {
-  return {
-    schema: EXCEL_RESTORE_SCHEMA,
-    schemaVersion: EXCEL_RESTORE_SCHEMA_VERSION,
-    createdAt: new Date().toISOString(),
-    fiscalYearStart: fiscalYearRecords[0]?.fiscalYearStart || getCurrentFiscalYearStart(),
-    vehicle: normalizeVehicleValue(vehicle),
-    driver: {
-      storageValue: driverIdentity.storageValue,
-      displayValue: driverIdentity.displayValue,
-      aliases: driverIdentity.aliases,
-      normalizedKey: driverIdentity.normalizedKey
-    },
-    months: fiscalYearRecords.map((entry) => {
-      const recordState = cloneRecordState(entry.recordState, entry.monthKey);
-      return {
-        month: entry.monthKey,
-        checks: recordState.checks,
-        operationManager: recordState.operationManager,
-        maintenanceManager: recordState.maintenanceManager,
-        maintenanceBottomByDay: recordState.maintenanceBottomByDay,
-        maintenanceRecordsByDay: recordState.maintenanceRecordsByDay,
-        holidayDays: recordState.holidayDays
-      };
-    })
-  };
-}
 
 function fitExcelMonthToPrintedPage(workbookDoc, worksheetDoc, sheetName, sheetIndex) {
   const pageSetup = worksheetDoc.getElementsByTagNameNS(EXCEL_SHEET_NAMESPACE, "pageSetup")[0];
@@ -3556,14 +3532,13 @@ function fitExcelMonthToPrintedPage(workbookDoc, worksheetDoc, sheetName, sheetI
 }
 
 async function downloadExcel(options = {}) {
-  if (state.view.csvOnly) return;
+  if (state.view.csvOnly || !isSummaryView()) return;
   const {
     fileName = buildExcelFileName(),
     statusLabel = "スプレッドシート",
     fitPrintPage = false
   } = options;
   const vehicle = vehicleEl.value.trim();
-  const driverIdentity = getDriverIdentity();
   if (!vehicle) {
     setStatus(`${statusLabel}保存前に車番を選択してください`, true);
     return;
@@ -3597,7 +3572,7 @@ async function downloadExcel(options = {}) {
   const styleFillVariantMap = buildStyleFillVariantMap(stylesDoc);
   const wrapStyles = new Map();
   const stampMediaStore = await createExcelStampMediaStore(workbook, contentTypesDoc);
-  const fiscalYearRecords = buildFiscalYearExcelRecords(driverIdentity);
+  const fiscalYearRecords = buildFiscalYearExcelRecords();
 
   if (!targetSheet) {
     throw new Error("Excelテンプレート内の出力先シートが見つかりません");
@@ -3638,7 +3613,7 @@ async function downloadExcel(options = {}) {
     workbookDoc,
     workbookRelsDoc,
     contentTypesDoc,
-    isSummaryView() ? { schema: EXCEL_SUMMARY_SCHEMA } : buildExcelRestorePayload(fiscalYearRecords, vehicle, driverIdentity)
+    { schema: EXCEL_SUMMARY_SCHEMA }
   );
 
   workbook.file("[Content_Types].xml", serializeXmlDocument(contentTypesDoc));
@@ -3859,7 +3834,7 @@ async function applyExcelRestorePayload(restoredData) {
 
 async function restoreExcel() {
   const chooseFile = await confirmInPage(
-    "「スプレッドシート出力」または「Excelファイル出力」で保存した、運転者別の .xlsx ファイルから、年度12か月分の点検データを復元できます。\n\n"
+    "以前に「スプレッドシート出力」または「Excelファイル出力」で保存した、運転者別の .xlsx ファイルから、年度12か月分の点検データを復元できます。\n\n"
     + "復元した内容は、画面で確認してから「保存」を押すと反映されます。",
     { titleText: "点検表を復元", confirmText: "ファイルを選ぶ" }
   );
@@ -4344,7 +4319,7 @@ function updateInspectionControls() {
   const locked = state.busy || Boolean(maintenanceNoteDialogResolve);
   if (locked) dailyBulkCheckClicks = null;
   const hasVehicle = Boolean(state.view.vehicle);
-  const excelExportDisabled = locked || !hasVehicle || Boolean(state.view.csvOnly);
+  const excelExportDisabled = locked || !hasVehicle || !isSummaryView() || Boolean(state.view.csvOnly);
   monthEl.disabled = locked;
   vehicleEl.disabled = locked || state.referenceLoading;
   driverEl.disabled = locked || !hasVehicle;
